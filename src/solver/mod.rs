@@ -1,0 +1,637 @@
+pub mod constructive;
+pub mod gls;
+pub mod periodic;
+pub mod rng;
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, ensure};
+use jagua_rs::probs::spp::entities::SPSolution;
+
+use crate::checker::{CheckReport, CheckerConfig, verify_solution};
+use crate::model::SolutionOutput;
+use crate::preprocess::{PreprocessedProblem, default_cde_config};
+use crate::solver::constructive::{
+    BlfObjective, OrderStrategy, PieceOrientCache, RotationPolicy, VerticalBias,
+    construct_blf_layout, export_and_verify_case_a, find_initial_n0,
+};
+use crate::solver::gls::{GlobalLevelProgress, run_gls_team, trace_enabled};
+use crate::solver::periodic::{build_periodic_tiles, build_warm_start_from_tile};
+
+#[derive(Debug, Clone)]
+pub struct SolverConfig {
+    pub time_limit: Duration,
+    pub threads: usize,
+    pub seed: u64,
+    pub enable_gls: bool,
+    pub enable_periodic: bool,
+    pub enable_early_bailout: bool,
+}
+
+impl Default for SolverConfig {
+    fn default() -> Self {
+        Self {
+            time_limit: Duration::from_secs(110),
+            threads: 16,
+            seed: 42,
+            enable_gls: true,
+            enable_periodic: true,
+            enable_early_bailout: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SolveResult {
+    pub solution: SolutionOutput,
+    pub report: CheckReport,
+    pub elapsed: Duration,
+    pub n_lbf: usize,
+    pub history: Vec<(usize, f64)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TeamSpec {
+    policy: RotationPolicy,
+    team_threads: usize,
+    use_periodic: bool,
+}
+
+fn push_split_teams(
+    teams: &mut Vec<TeamSpec>,
+    policy: RotationPolicy,
+    mut total_threads: usize,
+    coop_size: usize,
+    has_tiles: bool,
+    allow_periodic: bool,
+) {
+    let mut idx = 0usize;
+    let max_group = coop_size.max(1);
+    while total_threads > 0 {
+        let g = if max_group >= 3 && total_threads >= 3 {
+            3
+        } else if max_group >= 2 && total_threads >= 2 {
+            2
+        } else {
+            1
+        };
+        teams.push(TeamSpec {
+            policy,
+            team_threads: g,
+            use_periodic: has_tiles && allow_periodic && idx.is_multiple_of(2),
+        });
+        total_threads -= g;
+        idx += 1;
+    }
+}
+
+fn assign_teams(
+    num_threads: usize,
+    has_tiles: bool,
+    total_pieces: usize,
+    has_concave: bool,
+) -> Vec<TeamSpec> {
+    let large_n = total_pieces > 550;
+    match num_threads {
+        0 | 1 => vec![TeamSpec {
+            policy: RotationPolicy::Step90,
+            team_threads: 1,
+            use_periodic: has_tiles,
+        }],
+        2 => vec![
+            TeamSpec {
+                policy: RotationPolicy::Step90,
+                team_threads: 1,
+                use_periodic: has_tiles,
+            },
+            TeamSpec {
+                policy: RotationPolicy::Step90,
+                team_threads: 1,
+                use_periodic: false,
+            },
+        ],
+        3 => {
+            if large_n {
+                vec![
+                    TeamSpec {
+                        policy: RotationPolicy::Step90,
+                        team_threads: 1,
+                        use_periodic: has_tiles,
+                    },
+                    TeamSpec {
+                        policy: RotationPolicy::Step90,
+                        team_threads: 1,
+                        use_periodic: false,
+                    },
+                    TeamSpec {
+                        policy: RotationPolicy::Axis4,
+                        team_threads: 1,
+                        use_periodic: false,
+                    },
+                ]
+            } else {
+                vec![
+                    TeamSpec {
+                        policy: RotationPolicy::Step90,
+                        team_threads: 2,
+                        use_periodic: has_tiles,
+                    },
+                    TeamSpec {
+                        policy: RotationPolicy::Axis4,
+                        team_threads: 1,
+                        use_periodic: false,
+                    },
+                ]
+            }
+        }
+        4 => {
+            let third_pol = if has_concave {
+                RotationPolicy::Axis8
+            } else {
+                RotationPolicy::Axis4
+            };
+            if large_n {
+                vec![
+                    TeamSpec {
+                        policy: RotationPolicy::Step90,
+                        team_threads: 1,
+                        use_periodic: has_tiles,
+                    },
+                    TeamSpec {
+                        policy: RotationPolicy::Step90,
+                        team_threads: 1,
+                        use_periodic: false,
+                    },
+                    TeamSpec {
+                        policy: RotationPolicy::Step90,
+                        team_threads: 1,
+                        use_periodic: has_tiles,
+                    },
+                    TeamSpec {
+                        policy: third_pol,
+                        team_threads: 1,
+                        use_periodic: has_tiles && has_concave,
+                    },
+                ]
+            } else if !has_tiles {
+                vec![
+                    TeamSpec {
+                        policy: RotationPolicy::Step90,
+                        team_threads: 3,
+                        use_periodic: false,
+                    },
+                    TeamSpec {
+                        policy: third_pol,
+                        team_threads: 1,
+                        use_periodic: false,
+                    },
+                ]
+            } else {
+                vec![
+                    TeamSpec {
+                        policy: RotationPolicy::Step90,
+                        team_threads: 2,
+                        use_periodic: true,
+                    },
+                    TeamSpec {
+                        policy: RotationPolicy::Step90,
+                        team_threads: 1,
+                        use_periodic: false,
+                    },
+                    TeamSpec {
+                        policy: third_pol,
+                        team_threads: 1,
+                        use_periodic: has_concave,
+                    },
+                ]
+            }
+        }
+        w => {
+            let step90_coop = if large_n { 1 } else { 3 };
+            let other_coop = if large_n { 1 } else { 2 };
+            let cont_t = (w / 8).max(1);
+            let axis8_t = (w / 8).max(1);
+            let axis4_t = (w / 4).max(1);
+            let step90_t = w.saturating_sub(cont_t + axis8_t + axis4_t);
+
+            let mut teams = Vec::new();
+            push_split_teams(
+                &mut teams,
+                RotationPolicy::Step90,
+                step90_t,
+                step90_coop,
+                has_tiles,
+                true,
+            );
+            push_split_teams(
+                &mut teams,
+                RotationPolicy::Axis4,
+                axis4_t,
+                other_coop,
+                has_tiles,
+                true,
+            );
+            push_split_teams(
+                &mut teams,
+                RotationPolicy::Axis8,
+                axis8_t,
+                other_coop,
+                has_tiles,
+                true,
+            );
+            push_split_teams(
+                &mut teams,
+                RotationPolicy::Continuous3D,
+                cont_t,
+                other_coop,
+                has_tiles,
+                false,
+            );
+            teams
+        }
+    }
+}
+
+fn diversity_config(wid: usize, worker_seed: u64) -> (OrderStrategy, VerticalBias, BlfObjective) {
+    let bias = match wid % 3 {
+        0 => VerticalBias::BottomLeft,
+        1 => VerticalBias::TopLeft,
+        _ => VerticalBias::Alternating,
+    };
+    let obj = if wid % 4 == 3 {
+        BlfObjective::MinXMin
+    } else {
+        BlfObjective::MinXMax
+    };
+    let order = match wid {
+        0 => OrderStrategy::ConvexHullAreaDesc,
+        1 => OrderStrategy::AreaDesc,
+        2 => OrderStrategy::DiameterDesc,
+        3 => OrderStrategy::ConcaveFirst,
+        4 => OrderStrategy::PerimeterDesc,
+        _ => OrderStrategy::Jittered(worker_seed ^ 0x517C_C1B7_2722_0A95),
+    };
+    (order, bias, obj)
+}
+
+/// Level 2 Solver orchestrator (v2.1):
+/// Step 1 (Fast Constructive Placer) -> Step 2 (Ghost-Interlocked Periodic Tile, n_UB_eff >= 12)
+/// -> Step 3 (Cooperative GLS v2 Teams with Step90 + Axis4/Axis8/Continuous3D),
+/// always holding a CheckerF64-verified fallback.
+pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResult> {
+    let start = Instant::now();
+    let reserve = Duration::from_millis(1500).min(cfg.time_limit.mul_f64(0.15));
+    let search_deadline = start + cfg.time_limit.saturating_sub(reserve);
+
+    let mut init = find_initial_n0(pre, search_deadline, cfg.threads)?;
+    let n_lbf = init.best_n;
+    let mut best_n = init.best_n;
+    let mut best_solution = init.best_solution;
+    let mut best_report = init.best_report;
+    let mut history: Vec<(usize, f64)> = vec![(0, 0.0)];
+    if best_n > 0 {
+        history.push((best_n, start.elapsed().as_secs_f64()));
+    }
+
+    let sheet_diag = pre.input.l.hypot(pre.input.w);
+    let sheet_min_dim = pre.input.l.min(pre.input.w);
+    let provably_unplaceable = pre.pieces.iter().enumerate().any(|(idx, p)| {
+        let circle_too_big = matches!(
+            p.shape,
+            crate::model::PieceShape::Circle { radius } if 2.0 * radius > sheet_min_dim + 1e-6
+        );
+        let diag_too_big = p.diameter > sheet_diag + 1e-6;
+        let no_valid_angle = init.step90_cache.angles_by_type[idx].is_empty()
+            && init.axis4_cache.angles_by_type[idx].is_empty();
+        circle_too_big || diag_too_big || no_valid_angle
+    });
+
+    if !cfg.enable_gls
+        || best_n >= pre.n_ub_eff
+        || (best_n == 0 && provably_unplaceable)
+    {
+        ensure!(best_report.valid, "Initial constructive solution failed CheckerF64");
+        return Ok(SolveResult {
+            solution: best_solution,
+            report: best_report,
+            elapsed: start.elapsed(),
+            n_lbf,
+            history,
+        });
+    }
+
+    let cde_cfg = default_cde_config();
+    let l_target = pre.l_target_case_a();
+    let num_threads = cfg.threads.max(1);
+    let has_concave = pre.pieces.iter().any(|p| p.solidity < 0.7);
+    let total_ch_area: f64 = pre
+        .pieces
+        .iter()
+        .map(|p| {
+            let hull = if p.solidity > 0.0 {
+                p.area / p.solidity
+            } else {
+                p.area
+            };
+            (p.quantity as f64) * hull
+        })
+        .sum();
+    let weighted_solidity = if total_ch_area > 0.0 {
+        (pre.a_set / total_ch_area).min(1.0)
+    } else {
+        1.0
+    };
+    let probe_inst =
+        pre.build_jagua_instance_from_items(&init.base_items, 1, l_target, cde_cfg)?;
+    let axis8_cache = if num_threads >= 3 || has_concave {
+        Some(PieceOrientCache::build(
+            pre,
+            &probe_inst,
+            RotationPolicy::Axis8,
+        ))
+    } else {
+        None
+    };
+
+    // Step 2: Ghost-Interlocked Periodic Tile Warm-Start when n_UB_eff >= 12.
+    let rem_for_periodic = search_deadline.saturating_duration_since(Instant::now());
+    let mut tile_pool = Vec::new();
+    if cfg.enable_periodic && pre.n_ub_eff >= 12 && rem_for_periodic > Duration::from_secs(8) {
+        let ratio = if pre.n_ub_eff >= 25 { 0.09 } else { 0.055 };
+        let max_s = if pre.n_ub_eff >= 25 { 10.0 } else { 6.0 };
+        let p_budget =
+            Duration::from_secs_f64((cfg.time_limit.as_secs_f64() * ratio).clamp(2.5, max_s))
+                .min(rem_for_periodic.mul_f64(0.25));
+        let p_res = build_periodic_tiles(
+            pre,
+            &init.base_items,
+            &init.step90_cache,
+            &init.axis4_cache,
+            axis8_cache.as_ref(),
+            best_n,
+            p_budget,
+            num_threads,
+            cfg.seed,
+        )?;
+        tile_pool = p_res.tiles;
+        if let Some((promo_n, promo_sol, promo_rep)) = p_res.promoted_sol
+            && promo_n > best_n
+            && promo_rep.valid
+        {
+            best_n = promo_n;
+            best_solution = promo_sol;
+            best_report = promo_rep;
+            history.push((best_n, start.elapsed().as_secs_f64()));
+            init.cached_next_sol = None;
+        }
+    }
+
+    if best_n >= pre.n_ub_eff {
+        ensure!(best_report.valid, "Periodic promoted solution failed CheckerF64");
+        return Ok(SolveResult {
+            solution: best_solution,
+            report: best_report,
+            elapsed: start.elapsed(),
+            n_lbf,
+            history,
+        });
+    }
+
+    let mut cached_next_sol: Option<SPSolution> = init.cached_next_sol.take();
+
+    while best_n < pre.n_ub_eff && Instant::now() < search_deadline {
+        let n_try = best_n + 1;
+        if pre.util_eff(n_try) > 0.99 {
+            break;
+        }
+        if cfg.enable_early_bailout && weighted_solidity < 0.955 && pre.util_eff(n_try) > 0.94 {
+            if trace_enabled() {
+                eprintln!(
+                    "[BAIL-DENS] skipping n_try={n_try}: util_eff={:.2}% > 94% (weighted_solidity={:.3})",
+                    pre.util_eff(n_try) * 100.0,
+                    weighted_solidity
+                );
+            }
+            break;
+        }
+        if search_deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(250) {
+            break;
+        }
+
+        let shared_inst = pre.build_jagua_instance_from_items(
+            &init.base_items,
+            n_try,
+            (l_target * 1.6).max(2000.0),
+            cde_cfg,
+        )?;
+
+        // Baseline Step90 BLF solution for periodic guardrail & instant promotion check.
+        let base_blf_sol = if let Some(cached) = cached_next_sol.take() {
+            Some(cached)
+        } else {
+            construct_blf_layout(
+                pre,
+                &shared_inst,
+                &init.step90_cache,
+                OrderStrategy::ConvexHullAreaDesc,
+                VerticalBias::BottomLeft,
+                BlfObjective::MinXMax,
+                None,
+            )?
+            .map(|(sol, _)| sol)
+        };
+
+        if let Some(ref bsol) = base_blf_sol
+            && bsol.strip_width() <= l_target
+            && let Some((out, rep)) = export_and_verify_case_a(pre, bsol, n_try)?
+        {
+            best_n = n_try;
+            best_solution = out;
+            best_report = rep;
+            history.push((best_n, start.elapsed().as_secs_f64()));
+            continue;
+        }
+
+        let base_blf_w = base_blf_sol
+            .as_ref()
+            .map_or(f32::INFINITY, |s| s.strip_width());
+
+        let total_pieces = n_try * pre.pieces_per_set;
+        let teams = assign_teams(num_threads, !tile_pool.is_empty(), total_pieces, has_concave);
+        let solved_flag = AtomicBool::new(false);
+        let progress = GlobalLevelProgress::new(l_target, base_blf_w, cfg.enable_early_bailout);
+        let winner: Mutex<Option<(SolutionOutput, CheckReport)>> = Mutex::new(None);
+        let first_non_periodic_tid = teams.iter().position(|t| !t.use_periodic);
+        let team_errors: Mutex<Vec<anyhow::Error>> = Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            for (tid, spec) in teams.iter().enumerate() {
+                let shared_inst = &shared_inst;
+                let solved_flag = &solved_flag;
+                let progress = &progress;
+                let winner = &winner;
+                let team_errors = &team_errors;
+                let tile_pool = &tile_pool;
+                let step90_cache = &init.step90_cache;
+                let axis4_cache = &init.axis4_cache;
+                let axis8_cache = &axis8_cache;
+                let base_blf_ref = &base_blf_sol;
+
+                scope.spawn(move || {
+                    let res = (|| -> Result<()> {
+                        if solved_flag.load(Ordering::Acquire) || Instant::now() >= search_deadline {
+                            return Ok(());
+                        }
+                        let cache = match spec.policy {
+                            RotationPolicy::Step90 => step90_cache,
+                            RotationPolicy::Axis4 => axis4_cache,
+                            RotationPolicy::Axis8 | RotationPolicy::Continuous3D => {
+                                axis8_cache.as_ref().unwrap_or(step90_cache)
+                            }
+                        };
+                        let team_seed = cfg
+                            .seed
+                            .wrapping_add((n_try as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            ^ ((tid as u64).wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                        let (ord, bias, obj) = diversity_config(tid, team_seed);
+
+                        let mut init_sol_opt: Option<SPSolution> = None;
+
+                        if spec.use_periodic && !tile_pool.is_empty() {
+                            let matching: Vec<_> = tile_pool
+                                .iter()
+                                .filter(|t| match spec.policy {
+                                    RotationPolicy::Step90 => t.policy == RotationPolicy::Step90,
+                                    RotationPolicy::Axis4 => t.policy == RotationPolicy::Axis4,
+                                    RotationPolicy::Axis8 => {
+                                        t.policy == RotationPolicy::Axis8
+                                            || t.policy == RotationPolicy::Step90
+                                    }
+                                    RotationPolicy::Continuous3D => true,
+                                })
+                                .collect();
+                            if !matching.is_empty() {
+                                let tile = matching[tid % matching.len()];
+                                if let Some((p_sol, p_w)) = build_warm_start_from_tile(
+                                    pre,
+                                    shared_inst,
+                                    tile,
+                                    n_try,
+                                    cache,
+                                    spec.policy,
+                                    ord,
+                                    bias,
+                                )? {
+                                    let accepted = p_w <= base_blf_w * 1.02;
+                                    if trace_enabled() {
+                                        eprintln!(
+                                            "[TEAM t={tid}] periodic ws n={n_try} pol={:?} tile_pol={:?} p_w={p_w:.1} vs blf={base_blf_w:.1} accepted={accepted}",
+                                            spec.policy, tile.policy
+                                        );
+                                    }
+                                    if accepted {
+                                        init_sol_opt = Some(p_sol);
+                                    }
+                                }
+                            }
+                        }
+
+                        if init_sol_opt.is_none() {
+                            if Some(tid) == first_non_periodic_tid
+                                && let Some(ref bsol) = *base_blf_ref
+                            {
+                                init_sol_opt = Some(bsol.clone());
+                            } else {
+                                init_sol_opt = match construct_blf_layout(
+                                    pre,
+                                    shared_inst,
+                                    cache,
+                                    ord,
+                                    bias,
+                                    obj,
+                                    None,
+                                )? {
+                                    Some((sol, _)) => Some(sol),
+                                    None => base_blf_ref.clone(),
+                                };
+                            }
+                        }
+
+                        let Some(init_sol) = init_sol_opt else {
+                            return Ok(());
+                        };
+
+                        if init_sol.strip_width() <= l_target
+                            && let Some((out, rep)) =
+                                export_and_verify_case_a(pre, &init_sol, n_try)?
+                        {
+                            let mut guard = winner.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some((out, rep));
+                            }
+                            solved_flag.store(true, Ordering::Release);
+                            return Ok(());
+                        }
+
+                        if let Some((out, rep)) = run_gls_team(
+                            pre,
+                            shared_inst,
+                            init_sol,
+                            cache,
+                            spec.policy,
+                            spec.team_threads,
+                            tid,
+                            team_seed,
+                            search_deadline,
+                            solved_flag,
+                            progress,
+                            n_try,
+                        )? {
+                            let mut guard = winner.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some((out, rep));
+                            }
+                            solved_flag.store(true, Ordering::Release);
+                        }
+                        Ok(())
+                    })();
+
+                    if let Err(e) = res {
+                        team_errors.lock().unwrap().push(e);
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = team_errors.into_inner().unwrap().into_iter().next() {
+            return Err(err);
+        }
+
+        if let Some((out, rep)) = winner.into_inner().unwrap() {
+            best_n = n_try;
+            best_solution = out;
+            best_report = rep;
+            history.push((best_n, start.elapsed().as_secs_f64()));
+        } else {
+            break;
+        }
+    }
+
+    ensure!(best_report.valid, "Cached best solution unexpectedly invalid");
+    let final_report = verify_solution(&pre.input, &best_solution, &CheckerConfig::official());
+    ensure!(
+        final_report.valid,
+        "Final NestForge solution failed CheckerF64: {:?}",
+        final_report.errors.first()
+    );
+
+    Ok(SolveResult {
+        solution: best_solution,
+        report: final_report,
+        elapsed: start.elapsed(),
+        n_lbf,
+        history,
+    })
+}

@@ -1,0 +1,27 @@
+# Rust build artifacts (keep Cargo.lock for reproducible builds across machines)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Batch / benchmark temporary inputs, outputs, manifests, and ad-hoc CSVs
+in_rand*/
+out_rand*/
+out_raw*/
+out_*/
+manifest_*.json
+rand*.csv
+
+# Logs
+*.log
+
+# IDE & Editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
