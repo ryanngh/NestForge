@@ -668,6 +668,8 @@ fn search_periodic_move(
     }
     let min_dim = cache.min_dim_by_type[type_idx];
     let is_circle = cache.is_circle[type_idx];
+    let allow_cont_rot = policy == RotationPolicy::Continuous3D && !is_circle;
+    let base_shape = prob.instance().item(type_idx).shape_cd();
     let cur_dt = prob.layout().placed_items()[state.real_pk[id]].d_transf();
     let cur_w_loss = state.current_weighted_loss(id);
     if cur_w_loss <= 0.0 {
@@ -699,20 +701,36 @@ fn search_periodic_move(
     }
 
     // 20 focussed samples around current periodic position
+    const TWO_PI: f32 = 2.0 * std::f32::consts::PI;
     for _ in 0..20 {
-        let ra = angs[rng.range_usize(angs.len())];
-        if ra.rot_bbox.width() + 1.0 >= p {
+        let (theta, rot_bbox) = if allow_cont_rot {
+            let r_pick = rng.next_f32();
+            if r_pick < 0.45 {
+                let th = (cur_dt.rotation() + rng.normal_approx() * 0.35).rem_euclid(TWO_PI);
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
+            } else if r_pick < 0.70 {
+                let th = rng.range_f32(0.0, TWO_PI);
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
+            } else {
+                let ra = angs[rng.range_usize(angs.len())];
+                (ra.theta, ra.rot_bbox)
+            }
+        } else {
+            let ra = angs[rng.range_usize(angs.len())];
+            (ra.theta, ra.rot_bbox)
+        };
+        if rot_bbox.width() + 1.0 >= p {
             continue;
         }
-        let ty_min = -ra.rot_bbox.y_min + EPS_IN;
-        let ty_max = w_jagua - ra.rot_bbox.y_max - EPS_IN;
+        let ty_min = -rot_bbox.y_min + EPS_IN;
+        let ty_max = w_jagua - rot_bbox.y_max - EPS_IN;
         if ty_min > ty_max {
             continue;
         }
         let tx = state.wrap_x(rng.range_f32(cur_tx - pad_x, cur_tx + pad_x));
         let lo_y = (cur_ty - pad_y).max(ty_min).min(ty_max);
         let hi_y = (cur_ty + pad_y).min(ty_max).max(lo_y);
-        let dt = DTransformation::new(ra.theta, (tx, rng.range_f32(lo_y, hi_y)));
+        let dt = DTransformation::new(theta, (tx, rng.range_f32(lo_y, hi_y)));
         let cutoff = if best_samples.len() < 3 {
             f32::INFINITY
         } else {
@@ -728,17 +746,23 @@ fn search_periodic_move(
 
     // 32 tile-wide uniform samples
     for _ in 0..32 {
-        let ra = angs[rng.range_usize(angs.len())];
-        if ra.rot_bbox.width() + 1.0 >= p {
+        let (theta, rot_bbox) = if allow_cont_rot && rng.next_f32() < 0.5 {
+            let th = rng.range_f32(0.0, TWO_PI);
+            (th, rotated_bbox_fast(base_shape.as_ref(), th))
+        } else {
+            let ra = angs[rng.range_usize(angs.len())];
+            (ra.theta, ra.rot_bbox)
+        };
+        if rot_bbox.width() + 1.0 >= p {
             continue;
         }
-        let ty_min = -ra.rot_bbox.y_min + EPS_IN;
-        let ty_max = w_jagua - ra.rot_bbox.y_max - EPS_IN;
+        let ty_min = -rot_bbox.y_min + EPS_IN;
+        let ty_max = w_jagua - rot_bbox.y_max - EPS_IN;
         if ty_min > ty_max {
             continue;
         }
         let dt = DTransformation::new(
-            ra.theta,
+            theta,
             (rng.range_f32(x_lo, x_hi), rng.range_f32(ty_min, ty_max)),
         );
         let cutoff = if best_samples.len() < 3 {
@@ -1073,6 +1097,7 @@ fn optimize_one_periodic_tile(
         VerticalBias::Alternating,
         BlfObjective::MinXMax,
         None,
+        Some(deadline),
     )?
     else {
         return Ok(None);
@@ -1308,15 +1333,15 @@ pub fn build_periodic_tiles(
     }
 
     let deadline = Instant::now() + budget;
-    let has_concave = pre.pieces.iter().any(|p| p.solidity < 0.7);
+    let has_concave = pre.pieces.iter().any(|p| p.solidity < 0.96);
     let n_jobs = threads.clamp(1, 4);
 
     let mut tasks: Vec<(usize, RotationPolicy, u64)> = Vec::with_capacity(n_jobs);
     for j in 0..n_jobs {
         let k = k_cands[j % k_cands.len()];
         let pol = if j == n_jobs - 1 && has_concave && axis8_cache.is_some() && n_jobs >= 3 {
-            RotationPolicy::Axis8
-        } else if j == n_jobs - 1 && n_jobs >= 2 {
+            RotationPolicy::Continuous3D
+        } else if (j == n_jobs - 2 && n_jobs >= 4) || (j == n_jobs - 1 && n_jobs >= 2) {
             RotationPolicy::Axis4
         } else {
             RotationPolicy::Step90
@@ -1334,7 +1359,9 @@ pub fn build_periodic_tiles(
             .map(|&(k, pol, t_seed)| {
                 let cache = match pol {
                     RotationPolicy::Step90 => step90_cache,
-                    RotationPolicy::Axis8 => axis8_cache.unwrap_or(step90_cache),
+                    RotationPolicy::Axis8 | RotationPolicy::Continuous3D => {
+                        axis8_cache.unwrap_or(step90_cache)
+                    }
                     _ => axis4_cache,
                 };
                 optimize_one_periodic_tile(pre, base_items, k, cache, pol, t_seed, deadline)
@@ -1444,14 +1471,12 @@ pub fn build_periodic_tiles(
         }
         let cache = match tile.policy {
             RotationPolicy::Step90 => step90_cache,
-            RotationPolicy::Axis8 => axis8_cache.unwrap_or(step90_cache),
+            RotationPolicy::Axis8 | RotationPolicy::Continuous3D => {
+                axis8_cache.unwrap_or(step90_cache)
+            }
             _ => axis4_cache,
         };
-        let eff_policy = if matches!(tile.policy, RotationPolicy::Axis8 | RotationPolicy::Axis4 | RotationPolicy::Step90) {
-            tile.policy
-        } else {
-            RotationPolicy::Step90
-        };
+        let eff_policy = tile.policy;
         loop {
             if Instant::now() >= promo_deadline {
                 break;
@@ -1476,6 +1501,7 @@ pub fn build_periodic_tiles(
                 eff_policy,
                 OrderStrategy::ConvexHullAreaDesc,
                 VerticalBias::BottomLeft,
+                Some(promo_deadline),
             )? && ws_w <= l_target
                 && let Some((out, rep)) = export_and_verify_case_a(pre, &ws_sol, n_try)?
             {
@@ -1505,6 +1531,7 @@ pub fn build_warm_start_from_tile(
     policy: RotationPolicy,
     order: OrderStrategy,
     v_bias: VerticalBias,
+    deadline: Option<Instant>,
 ) -> Result<Option<(SPSolution, f32)>> {
     let l_target = pre.l_target_case_a();
     let caps: Vec<usize> = pre.pieces.iter().map(|p| p.quantity * n_try).collect();
@@ -1538,5 +1565,13 @@ pub fn build_warm_start_from_tile(
         }
     }
 
-    construct_blf_remaining(pre, &mut prob, cache, order, v_bias, BlfObjective::MinXMax)
+    construct_blf_remaining(
+        pre,
+        &mut prob,
+        cache,
+        order,
+        v_bias,
+        BlfObjective::MinXMax,
+        deadline,
+    )
 }

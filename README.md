@@ -24,7 +24,7 @@ File chạy: `./target/release/nestforge`
 
 ## 2. Bốc Random `<K>` File Từ `train/`
 
-Thay `<K>` bằng số file bạn muốn test (ví dụ `30` hoặc `100`):
+Thay `<K>` bằng số file muốn test (ví dụ `30` hoặc `100`):
 
 ### Windows (PowerShell)
 ```powershell
@@ -41,7 +41,7 @@ python3 -c "import glob, random, shutil; random.seed(42); [shutil.copy(f, 'in_ra
 
 ---
 
-## 3. Hướng dẫn Chạy (Set `--time`, `--threads`, Input/Output JSON & CSV)
+## 3. Hướng dẫn Chạy (Set `--time`, `--threads`, Xuất cả JSON & CSV)
 
 > **Gợi ý chọn tham số:**
 > - `--time`: thời gian tối đa mỗi file (thi thật: `110`, test nhanh: `30`).
@@ -57,44 +57,29 @@ python3 -c "import glob, random, shutil; random.seed(42); [shutil.copy(f, 'in_ra
 ./target/release/nestforge train/set_000294.json out_rand/set_000294.json --time 110 --threads 10
 ```
 
-### 3.2. Chạy cả folder Input JSON → xuất toàn bộ Output JSON vào folder đích
-```powershell
-# Windows (tuần tự từng file, mỗi file ăn full 16 luồng)
-.\target\release\nestforge.exe batch in_rand out_rand --time 110 --threads 16
-
-# Windows (chạy song song 4 file cùng lúc cho nhanh)
-.\target\release\nestforge.exe batch in_rand out_rand --time 110 --threads 4 --jobs 4
-```
-```bash
-# MacBook (tuần tự từng file, full 10 nhân)
-./target/release/nestforge batch in_rand out_rand --time 110 --threads 10
-
-# MacBook (song song 2 file, mỗi file 5 nhân)
-./target/release/nestforge batch in_rand out_rand --time 110 --threads 5 --jobs 2
-```
-
-### 3.3. Chạy & xuất file CSV chuẩn 15 cột
-File CSV xuất ra có đầy đủ 15 cột:
-`file, n_types, pieces_per_set, n_ub, n_ub_eff, n_lbf, n_20s, n_60s, n_110s, best_time_s, total_time_s, wa_mm2, util_pct, min_gap_mm, checker_ok`
+### 3.2. Chạy cả folder → tự động xuất cả JSON lẫn `results.csv` vào trong `out_rand/`
+Chạy `batch <IN_DIR> <OUT_DIR>` sẽ tự động xuất **cùng lúc**:
+1. Toàn bộ file nghiệm **`.json`** vào thư mục `<OUT_DIR>/`
+2. File **`<OUT_DIR>/results.csv`** (ví dụ `out_rand/results.csv`, có thể đổi bằng `--out-csv <đường_dẫn.csv>`) chuẩn 15 cột (3 cột mốc thời gian tự đổi theo `--time`, mặc định với `--time 110` là `n_20s, n_60s, n_110s`; với `--time 30` là `n_6s, n_18s, n_30s`): `file, n_types, pieces_per_set, n_ub, n_ub_eff, n_lbf, n_<20%T>s, n_<60%T>s, n_<T>s, best_time_s, total_time_s, wa_mm2, util_pct, min_gap_mm, checker_ok`
 
 #### Windows (PowerShell)
 ```powershell
-# 1. Tạo manifest từ folder in_rand
-@{ files = (Get-ChildItem in_rand\*.json | Sort-Object Name | Select-Object -ExpandProperty Name) } | ConvertTo-Json | Set-Content manifest_rand.json
+# Chạy tuần tự từng file (mỗi file ăn full 16 luồng — giống thi thật)
+.\target\release\nestforge.exe batch in_rand out_rand --time 110 --threads 16
 
-# 2. Chạy và xuất CSV (+ Markdown)
-.\target\release\nestforge.exe --benchmark manifest_rand.json --dataset in_rand --out-csv results.csv --out-md results.md --time 110 --threads 16 --jobs 1
+# Hoặc chạy song song 4 file cùng lúc cho nhanh
+.\target\release\nestforge.exe batch in_rand out_rand --time 110 --threads 4 --jobs 4
 ```
 
-#### MacBook / Linux
+#### MacBook (M5 10-core) / Linux
 ```bash
-# 1. Tạo manifest từ folder in_rand
-python3 -c "import glob, json, os; json.dump({'files': sorted(os.path.basename(p) for p in glob.glob('in_rand/*.json'))}, open('manifest_rand.json','w'))"
+# Chạy tuần tự từng file (full 10 nhân — giống thi thật)
+./target/release/nestforge batch in_rand out_rand --time 110 --threads 10
 
-# 2. Chạy và xuất CSV (+ Markdown)
-./target/release/nestforge --benchmark manifest_rand.json --dataset in_rand --out-csv results.csv --out-md results.md --time 110 --threads 10 --jobs 1
+# Hoặc chạy song song 2 file cùng lúc cho nhanh
+./target/release/nestforge batch in_rand out_rand --time 110 --threads 5 --jobs 2
 ```
-*(Muốn chạy song song nhanh hơn trong `--benchmark`, đổi `--threads 16 --jobs 1` thành `--threads 4 --jobs 4` trên Windows, hoặc `--threads 5 --jobs 2` trên MacBook.)*
+*(Có thể thêm `--out-csv <tên.csv>` để đổi tên file CSV, hoặc `--out-md <tên.md>` nếu muốn xuất thêm bảng Markdown.)*
 
 ---
 

@@ -164,7 +164,20 @@ pub fn write_solution_json(path: &Path, sol: &SolutionOutput) -> Result<()> {
             .with_context(|| format!("failed to create output directory {}", parent.display()))?;
     }
     let json = format_solution_json(sol);
-    fs::write(path, json)
-        .with_context(|| format!("failed to write solution JSON {}", path.display()))?;
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "solution.json".into());
+    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&tmp, json) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("failed to write temp solution {}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| {
+            format!("failed to replace {} from {}", path.display(), tmp.display())
+        });
+    }
     Ok(())
 }
