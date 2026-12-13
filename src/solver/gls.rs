@@ -27,6 +27,7 @@ use crate::solver::constructive::{
     PieceOrientCache, RotationPolicy, export_and_verify_case_a, rotated_bbox_fast,
     translation_bounds,
 };
+use crate::solver::relax::{RelaxMode, relax_problem_in_place};
 use crate::solver::rng::{FastRng, FxBuildHasher, FxHashMap};
 
 const TWO_PI: f32 = 2.0 * PI;
@@ -470,6 +471,80 @@ impl CollisionTracker {
     }
 
     #[inline]
+    pub fn placed_soa_of(&self, id: usize) -> &PoleSoA {
+        &self.placed_soa[id]
+    }
+
+    /// Updates changed item poses in-place while preserving `id` indices (keeps `GlsWeights` aligned).
+    pub fn batch_update_poses(&mut self, prob: &mut SPProblem, new_dts: &[DTransformation]) {
+        debug_assert_eq!(new_dts.len(), self.n);
+        for id in 0..self.n {
+            let old_pk = self.pk_of_id[id];
+            let cur_dt = prob.layout().placed_items()[old_pk].d_transf();
+            if cur_dt != new_dts[id] {
+                self.id_of_pk.remove(&old_pk);
+                prob.remove_item(old_pk);
+                let new_pk = prob.place_item(SPPlacement {
+                    item_idx: self.type_of_id[id],
+                    d_transf: new_dts[id],
+                });
+                self.pk_of_id[id] = new_pk;
+                self.id_of_pk.insert(new_pk, id);
+            }
+        }
+
+        let layout = prob.layout();
+        let cde = layout.cde();
+        let cbox = cde.bbox();
+        for id in 0..self.n {
+            let pk = self.pk_of_id[id];
+            self.placed_soa[id].load_from_poly(layout.placed_items()[pk].shape());
+        }
+        self.refresh_hkeys_linear(cde);
+
+        for list in &mut self.colliders {
+            list.clear();
+        }
+        self.cont_loss.fill(0.0);
+        self.item_pair_loss.fill(0.0);
+        self.total_loss = 0.0;
+        self.n_active_collisions = 0;
+
+        for id in 0..self.n {
+            let pk = self.pk_of_id[id];
+            let shape = layout.placed_items()[pk].shape();
+            let hkey = self.hkey_of_id[id];
+            self.collector.clear();
+            cde.collect_poly_collisions(shape, &hkey, &mut self.collector);
+            for (_, entity) in self.collector.iter() {
+                match *entity {
+                    BasicHazardEntity::PlacedItem { pk: other_pk, .. } => {
+                        if let Some(&j) = self.id_of_pk.get(&other_pk)
+                            && id < j
+                        {
+                            let other_shape = layout.placed_items()[other_pk].shape();
+                            let pen = pair_overlap_penalty(shape, other_shape);
+                            self.colliders[id].push((j, pen));
+                            self.colliders[j].push((id, pen));
+                            self.item_pair_loss[id] += pen;
+                            self.item_pair_loss[j] += pen;
+                            self.n_active_collisions += 1;
+                        }
+                    }
+                    _ => {
+                        if self.cont_loss[id] == 0.0 {
+                            let cl = container_overlap_penalty(shape, cbox);
+                            self.cont_loss[id] = cl;
+                            self.n_active_collisions += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.recompute_total_loss();
+    }
+
+    #[inline]
     fn recompute_total_loss(&mut self) {
         if self.n_active_collisions == 0 {
             self.total_loss = 0.0;
@@ -508,12 +583,8 @@ impl CollisionTracker {
         let layout = prob.layout();
         self.id_of_pk.clear();
         for (id, &new_pk) in snap.pk_of_id.iter().enumerate() {
-            let changed =
-                self.pk_of_id.get(id).copied() != Some(new_pk) || self.placed_soa[id].x.is_empty();
             self.id_of_pk.insert(new_pk, id);
-            if changed {
-                self.placed_soa[id].load_from_poly(layout.placed_items()[new_pk].shape());
-            }
+            self.placed_soa[id].load_from_poly(layout.placed_items()[new_pk].shape());
         }
 
         self.pk_of_id.clone_from(&snap.pk_of_id);
@@ -994,7 +1065,7 @@ where
     (pos, cur_loss)
 }
 
-fn search_best_move_for_item(
+pub(crate) fn search_best_move_for_item(
     prob: &SPProblem,
     tracker: &mut CollisionTracker,
     weights: &GlsWeights,
@@ -1035,19 +1106,28 @@ fn search_best_move_for_item(
     let (focus_y_min, focus_y_max) = (cur_ty - pad_y, cur_ty + pad_y);
 
     // 1. Focussed sampling (25 samples).
+    let cur_theta = cur_dt.rotation();
+    let cur_flip_theta = (cur_theta + PI).rem_euclid(TWO_PI);
+    let cur_oblique = !is_circle && (cur_theta % std::f32::consts::FRAC_PI_2).min(std::f32::consts::FRAC_PI_2 - (cur_theta % std::f32::consts::FRAC_PI_2)) > 0.05;
     for _ in 0..25 {
         let (theta, rot_bbox) = if allow_cont_rot {
             let p = rng.next_f32();
-            if p < 0.4 {
-                let th = (cur_dt.rotation() + rng.normal_approx() * 0.35).rem_euclid(TWO_PI);
+            if p < 0.30 {
+                let th = if rng.next_f32() < 0.75 { cur_theta } else { cur_flip_theta };
                 (th, rotated_bbox_fast(base_shape.as_ref(), th))
-            } else if p < 0.7 {
+            } else if p < 0.58 {
+                let th = (cur_theta + rng.normal_approx() * 0.25).rem_euclid(TWO_PI);
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
+            } else if p < 0.80 {
                 let th = rng.range_f32(0.0, TWO_PI);
                 (th, rotated_bbox_fast(base_shape.as_ref(), th))
             } else {
                 let ra = angs[rng.range_usize(angs.len())];
                 (ra.theta, ra.rot_bbox)
             }
+        } else if cur_oblique && rng.next_f32() < 0.40 {
+            let th = if rng.next_f32() < 0.75 { cur_theta } else { cur_flip_theta };
+            (th, rotated_bbox_fast(base_shape.as_ref(), th))
         } else {
             let ra = angs[rng.range_usize(angs.len())];
             (ra.theta, ra.rot_bbox)
@@ -1074,8 +1154,20 @@ fn search_best_move_for_item(
 
     // 2. Container-wide uniform sampling (50 samples).
     for _ in 0..50 {
-        let (theta, rot_bbox) = if allow_cont_rot && rng.next_f32() < 0.5 {
-            let th = rng.range_f32(0.0, TWO_PI);
+        let (theta, rot_bbox) = if allow_cont_rot {
+            let p = rng.next_f32();
+            if p < 0.30 {
+                let th = if rng.next_f32() < 0.5 { cur_theta } else { cur_flip_theta };
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
+            } else if p < 0.65 {
+                let th = rng.range_f32(0.0, TWO_PI);
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
+            } else {
+                let ra = angs[rng.range_usize(angs.len())];
+                (ra.theta, ra.rot_bbox)
+            }
+        } else if cur_oblique && rng.next_f32() < 0.30 {
+            let th = if rng.next_f32() < 0.5 { cur_theta } else { cur_flip_theta };
             (th, rotated_bbox_fast(base_shape.as_ref(), th))
         } else {
             let ra = angs[rng.range_usize(angs.len())];
@@ -1447,6 +1539,7 @@ fn separate_gls_coop(
     w_jagua: f32,
     iter_no_imprv_limit: usize,
     strike_limit: usize,
+    enable_relax: bool,
     master_rng: &mut FastRng,
     deadline: Instant,
     solved_flag: &AtomicBool,
@@ -1590,6 +1683,35 @@ fn separate_gls_coop(
         // Rollback to min_loss_sol WITHOUT resetting learned GLS weights!
         master_prob.restore(&min_loss_sol);
         master_tracker.restore_snapshot_for_problem(master_prob, &min_loss_snap);
+
+        // Hook 2: StrikeEscape relaxation on odd strikes using elevated GLS weights.
+        if enable_relax
+            && master_tracker.n >= 30
+            && n_strikes % 2 == 1
+            && n_strikes < strike_limit
+            && !progress.should_stop(solved_flag)
+            && Instant::now() < deadline
+        {
+            relax_problem_in_place(
+                master_prob,
+                master_tracker,
+                weights,
+                cache,
+                policy,
+                l_cur,
+                w_jagua,
+                RelaxMode::StrikeEscape,
+                25,
+            );
+            if master_tracker.is_separated() && master_prob.layout().is_collision_free() {
+                return (master_prob.save(), 0.0);
+            }
+            if master_tracker.total_loss < min_loss {
+                min_loss = master_tracker.total_loss;
+                min_loss_sol = master_prob.save();
+                min_loss_snap = master_tracker.save_snapshot();
+            }
+        }
     }
 
     if trace_enabled() {
@@ -1613,6 +1735,7 @@ pub fn run_gls_team(
     team_threads: usize,
     team_id: usize,
     seed: u64,
+    enable_relax: bool,
     deadline: Instant,
     solved_flag: &AtomicBool,
     progress: &GlobalLevelProgress,
@@ -1705,6 +1828,19 @@ pub fn run_gls_team(
                     shrink_strip_at_split(&mut master_prob, l_next, split_pos)?;
                     master_tracker.rebuild_from_problem(&master_prob);
                     weights.reset();
+                    if enable_relax && master_tracker.n >= 30 {
+                        relax_problem_in_place(
+                            &mut master_prob,
+                            &mut master_tracker,
+                            &weights,
+                            cache,
+                            policy,
+                            l_next,
+                            w_jagua,
+                            RelaxMode::ShrinkAssist,
+                            35,
+                        );
+                    }
                     separate_gls_coop(
                         &mut master_prob,
                         &mut master_tracker,
@@ -1717,6 +1853,7 @@ pub fn run_gls_team(
                         w_jagua,
                         150,
                         3,
+                        enable_relax,
                         &mut rng,
                         stage1_deadline,
                         solved_flag,
@@ -1748,6 +1885,7 @@ pub fn run_gls_team(
                         w_jagua,
                         150,
                         3,
+                        enable_relax,
                         &mut rng,
                         stage1_deadline,
                         solved_flag,
@@ -1803,15 +1941,35 @@ pub fn run_gls_team(
                 };
                 let l_next = (best_feas_w * (1.0 - step)).max(l_target);
                 let (cand_sol, cand_loss) = if infeas_pool.is_empty() {
-                    let split_pos = if shrink_idx.is_multiple_of(2) {
+                    let split_pos = if shrink_idx == 0
+                        && l_next <= l_target + 0.5
+                        && best_feas_w <= l_target * 1.015
+                    {
+                        best_feas_w
+                    } else if shrink_idx.is_multiple_of(3) {
                         best_feas_w * 0.5
-                    } else {
+                    } else if shrink_idx % 3 == 1 {
                         best_feas_w * rng.range_f32(0.20, 0.80)
+                    } else {
+                        best_feas_w * rng.range_f32(0.85, 1.00)
                     };
                     master_prob.restore(&best_feas_sol);
                     shrink_strip_at_split(&mut master_prob, l_next, split_pos)?;
                     master_tracker.rebuild_from_problem(&master_prob);
                     weights.reset();
+                    if enable_relax && master_tracker.n >= 30 {
+                        relax_problem_in_place(
+                            &mut master_prob,
+                            &mut master_tracker,
+                            &weights,
+                            cache,
+                            policy,
+                            l_next,
+                            w_jagua,
+                            RelaxMode::ShrinkAssist,
+                            35,
+                        );
+                    }
                     separate_gls_coop(
                         &mut master_prob,
                         &mut master_tracker,
@@ -1824,6 +1982,7 @@ pub fn run_gls_team(
                         w_jagua,
                         200,
                         3,
+                        enable_relax,
                         &mut rng,
                         stage2_deadline,
                         solved_flag,
@@ -1855,6 +2014,7 @@ pub fn run_gls_team(
                         w_jagua,
                         200,
                         3,
+                        enable_relax,
                         &mut rng,
                         stage2_deadline,
                         solved_flag,
@@ -1907,6 +2067,19 @@ pub fn run_gls_team(
                             shrink_strip_at_split(&mut master_prob, c_next, sp)?;
                             master_tracker.rebuild_from_problem(&master_prob);
                             weights.reset();
+                            if enable_relax && master_tracker.n >= 30 {
+                                relax_problem_in_place(
+                                    &mut master_prob,
+                                    &mut master_tracker,
+                                    &weights,
+                                    cache,
+                                    policy,
+                                    c_next,
+                                    w_jagua,
+                                    RelaxMode::ShrinkAssist,
+                                    35,
+                                );
+                            }
 
                             let (c_sol, c_loss) = separate_gls_coop(
                                 &mut master_prob,
@@ -1920,6 +2093,7 @@ pub fn run_gls_team(
                                 w_jagua,
                                 100,
                                 4,
+                                enable_relax,
                                 &mut rng,
                                 burst_deadline,
                                 solved_flag,
@@ -1992,6 +2166,19 @@ pub fn run_gls_team(
             shrink_strip_at_split(&mut master_prob, comp_next, sp)?;
             master_tracker.rebuild_from_problem(&master_prob);
             weights.reset();
+            if enable_relax && master_tracker.n >= 30 {
+                relax_problem_in_place(
+                    &mut master_prob,
+                    &mut master_tracker,
+                    &weights,
+                    cache,
+                    policy,
+                    comp_next,
+                    w_jagua,
+                    RelaxMode::ShrinkAssist,
+                    35,
+                );
+            }
 
             let (comp_sol, comp_loss) = separate_gls_coop(
                 &mut master_prob,
@@ -2005,6 +2192,7 @@ pub fn run_gls_team(
                 w_jagua,
                 100,
                 5,
+                enable_relax,
                 &mut rng,
                 deadline,
                 solved_flag,

@@ -1,18 +1,22 @@
 use std::f64::consts::PI;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nestforge::checker::{CheckerConfig, verify_solution};
-use nestforge::export::format_solution_json;
+use nestforge::export::{format_solution_json, write_solution_json};
 use nestforge::geometry::transform_point;
-use nestforge::model::{PieceSpec, ProblemInput, SolutionOutput};
+use nestforge::model::{PieceSpec, Placement, ProblemInput, SolutionOutput};
 use nestforge::preprocess::{PreprocessedProblem, default_cde_config};
 use nestforge::solver::constructive::{
     OrderStrategy, PieceOrientCache, RotationPolicy, VerticalBias, construct_blf_layout,
     export_and_verify_case_a, BlfObjective,
 };
-use nestforge::solver::gls::CollisionTracker;
+use nestforge::solver::gls::{CollisionTracker, GlsWeights, shrink_strip_at_split};
+use nestforge::solver::multilevel::{
+    ClusterFilter, cluster_member_world_dt, coarsen_clusters, construct_cluster_blf,
+};
 use nestforge::solver::periodic::{build_periodic_tiles, build_warm_start_from_tile};
+use nestforge::solver::relax::{RelaxMode, relax_problem_in_place};
 use nestforge::solver::rng::FastRng;
 use nestforge::solver::{SolverConfig, solve};
 use jagua_rs::geometry::DTransformation;
@@ -245,6 +249,7 @@ fn test_periodic_tile_unroll_and_checker_strict() {
         tile_pol,
         OrderStrategy::ConvexHullAreaDesc,
         VerticalBias::BottomLeft,
+        None,
     )
     .unwrap()
     .expect("warm start from periodic tile should succeed");
@@ -287,6 +292,7 @@ fn test_collision_tracker_exact_zero_no_f32_drift() {
         OrderStrategy::ConvexHullAreaDesc,
         VerticalBias::BottomLeft,
         BlfObjective::MinXMax,
+        None,
         None,
     )
     .unwrap()
@@ -357,6 +363,7 @@ fn test_ablation_flags_no_gls_and_no_periodic() {
             enable_gls: false,
             enable_periodic: false,
             enable_early_bailout: false,
+            ..SolverConfig::default()
         },
     )
     .unwrap();
@@ -372,9 +379,333 @@ fn test_ablation_flags_no_gls_and_no_periodic() {
             enable_gls: true,
             enable_periodic: false,
             enable_early_bailout: true,
+            ..SolverConfig::default()
         },
     )
     .unwrap();
     assert!(res_gls.report.valid);
     assert!(res_gls.report.n_sets >= res_con.report.n_sets);
+}
+
+#[test]
+fn test_restore_snapshot_reloads_placed_soa_on_same_slotmap_key() {
+    let input = ProblemInput {
+        l: 2000.0,
+        w: 1000.0,
+        pieces: vec![PieceSpec {
+            id: "R".to_string(),
+            quantity: 2,
+            vertices: Some(vec![
+                [0.0, 0.0],
+                [200.0, 0.0],
+                [200.0, 100.0],
+                [0.0, 100.0],
+            ]),
+            radius: None,
+        }],
+    };
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let cde_cfg = default_cde_config();
+    let inst = pre
+        .build_jagua_instance_case_a(1, pre.l_target_case_a(), cde_cfg, None, None)
+        .unwrap();
+    let cache = PieceOrientCache::build(&pre, &inst, RotationPolicy::Step90);
+    let (sol, _) = construct_blf_layout(
+        &pre,
+        &inst,
+        &cache,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut prob_a = SPProblem::new(inst.clone()).unwrap();
+    prob_a.restore(&sol);
+    let mut tracker_a = CollisionTracker::from_problem(&prob_a, pre.pieces.len());
+
+    let mut prob_b = prob_a.clone();
+    let mut tracker_b = CollisionTracker::from_problem(&prob_b, pre.pieces.len());
+
+    tracker_a.apply_move(&mut prob_a, 0, DTransformation::new(0.0, (100.0, 200.0)));
+    tracker_b.apply_move(&mut prob_b, 0, DTransformation::new(0.0, (900.0, 200.0)));
+    assert_eq!(
+        tracker_a.pk_of_id[0], tracker_b.pk_of_id[0],
+        "expected SlotMap key collision on cloned problems"
+    );
+
+    let sol_a = prob_a.save();
+    let snap_a = tracker_a.save_snapshot();
+    prob_b.restore(&sol_a);
+    tracker_b.restore_snapshot_for_problem(&prob_b, &snap_a);
+
+    let mut tracker_fresh = CollisionTracker::from_problem(&prob_b, pre.pieces.len());
+    let weights = GlsWeights::new(tracker_fresh.n);
+    let cand = DTransformation::new(0.0, (120.0, 200.0));
+    let loss_b = tracker_b
+        .eval_candidate(&prob_b, &weights, 1, cand, f32::INFINITY)
+        .unwrap();
+    let loss_fresh = tracker_fresh
+        .eval_candidate(&prob_b, &weights, 1, cand, f32::INFINITY)
+        .unwrap();
+
+    assert!(loss_b > 0.0);
+    assert!(
+        (loss_b - loss_fresh).abs() < 1e-4,
+        "stale placed_soa mismatch: restored={loss_b} vs fresh={loss_fresh}"
+    );
+}
+
+#[test]
+fn test_blf_deadline_and_atomic_checkpoint() {
+    let input = ProblemInput {
+        l: 2000.0,
+        w: 1000.0,
+        pieces: vec![PieceSpec {
+            id: "R".to_string(),
+            quantity: 2,
+            vertices: Some(vec![
+                [0.0, 0.0],
+                [200.0, 0.0],
+                [200.0, 100.0],
+                [0.0, 100.0],
+            ]),
+            radius: None,
+        }],
+    };
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let cde_cfg = default_cde_config();
+    let inst = pre
+        .build_jagua_instance_case_a(1, pre.l_target_case_a(), cde_cfg, None, None)
+        .unwrap();
+    let cache = PieceOrientCache::build(&pre, &inst, RotationPolicy::Step90);
+    let expired = Instant::now() - Duration::from_secs(1);
+    let res = construct_blf_layout(
+        &pre,
+        &inst,
+        &cache,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        None,
+        Some(expired),
+    )
+    .unwrap();
+    assert!(res.is_none());
+
+    let path = std::env::temp_dir().join(format!("nf_ckpt_{}.json", std::process::id()));
+    let empty = SolutionOutput {
+        placements: Vec::new(),
+    };
+    write_solution_json(&path, &empty).unwrap();
+    let updated = SolutionOutput {
+        placements: vec![Placement {
+            set_id: 1,
+            piece_id: "R".to_string(),
+            vertices: Some(vec![
+                [0.0, 0.0],
+                [200.0, 0.0],
+                [200.0, 100.0],
+                [0.0, 100.0],
+            ]),
+            center: None,
+        }],
+    };
+    write_solution_json(&path, &updated).unwrap();
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let parsed: SolutionOutput = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed.placements.len(), 1);
+    let tmp = path.with_file_name(format!(".nf_ckpt_{}.json.{}.tmp", std::process::id(), std::process::id()));
+    assert!(!tmp.exists());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn test_cluster_coarsen_valid_and_gain() {
+    let input = ProblemInput::from_file(Path::new(r"d:\Project\Hackathon\dataset\train\set_000000.json")).unwrap();
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let cde_cfg = default_cde_config();
+    let base_items = pre
+        .build_jagua_items_case_a(cde_cfg, Some(0.001), Some((0.01, 0.01)))
+        .unwrap();
+    let inst1 = pre
+        .build_jagua_instance_from_items(&base_items, 1, pre.l_target_case_a(), cde_cfg)
+        .unwrap();
+    let axis8_cache = PieceOrientCache::build(&pre, &inst1, RotationPolicy::Axis8);
+
+    let templates = coarsen_clusters(&pre, &base_items, &axis8_cache, Duration::from_secs(3), 4, 42).unwrap();
+    assert!(!templates.is_empty(), "expected coarsened templates on set_000000");
+
+    let p4_idx = pre.piece_index_by_id["piece4"];
+    let p1_idx = pre.piece_index_by_id["piece1"];
+    assert!(
+        templates.iter().any(|t| t.type_counts[p4_idx] >= 2 || t.type_counts[p1_idx] >= 2),
+        "expected homogeneous templates for piece4 or piece1"
+    );
+
+    // Verify every template is strictly collision-free when instantiated at center of sheet.
+    let cx = pre.l_target_case_a() * 0.5;
+    let cy = pre.w_jagua_case_a() * 0.5;
+    for tpl in &templates {
+        assert!(tpl.box_fill >= 0.72, "unexpected low box_fill {}", tpl.box_fill);
+        assert!(
+            tpl.gain_over_single >= 0.035 || (tpl.is_homogeneous && tpl.box_fill >= 0.80),
+            "template failed acceptance gain/fill threshold"
+        );
+        let inst = pre
+            .build_jagua_instance_from_items(&base_items, 4, pre.l_target_case_a(), cde_cfg)
+            .unwrap();
+        let mut prob = SPProblem::new(inst).unwrap();
+        let c_dt = DTransformation::new(0.0, (cx, cy));
+        for m in &tpl.members {
+            prob.place_item(SPPlacement {
+                item_idx: m.type_idx,
+                d_transf: cluster_member_world_dt(m.rel_dt, c_dt),
+            });
+        }
+        assert!(prob.layout().is_collision_free(), "template {} has internal collision", tpl.id);
+    }
+}
+
+#[test]
+fn test_cluster_filter_rigid_move() {
+    use jagua_rs::collision_detection::hazards::HazKey;
+    use jagua_rs::geometry::geo_traits::TransformableFrom;
+
+    let input = ProblemInput::from_file(Path::new(r"d:\Project\Hackathon\dataset\train\set_000000.json")).unwrap();
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let cde_cfg = default_cde_config();
+    let base_items = pre
+        .build_jagua_items_case_a(cde_cfg, Some(0.001), Some((0.01, 0.01)))
+        .unwrap();
+    let inst1 = pre
+        .build_jagua_instance_from_items(&base_items, 1, pre.l_target_case_a(), cde_cfg)
+        .unwrap();
+    let axis8_cache = PieceOrientCache::build(&pre, &inst1, RotationPolicy::Axis8);
+    let step90_cache = PieceOrientCache::build(&pre, &inst1, RotationPolicy::Step90);
+
+    let templates = coarsen_clusters(&pre, &base_items, &axis8_cache, Duration::from_secs(3), 4, 42).unwrap();
+    assert!(!templates.is_empty());
+
+    let n_sets = 20;
+    let (sol, w, placed) = construct_cluster_blf(
+        &pre,
+        &base_items,
+        &templates,
+        &step90_cache,
+        n_sets,
+        None,
+        0,
+        None,
+    )
+    .unwrap()
+    .expect("cluster BLF should succeed for 20 sets");
+    assert!(w <= pre.l_target_case_a(), "20 sets should fit inside L_target, got {w}");
+    assert!(!placed.is_empty(), "expected placed clusters");
+
+    let (_, rep) = export_and_verify_case_a(&pre, &sol, n_sets)
+        .unwrap()
+        .expect("cluster BLF layout must pass exact CheckerF64");
+    assert!(rep.valid);
+    assert_eq!(rep.n_sets, n_sets);
+
+    // Verify ClusterFilter excludes self-members during an in-place rigid shift check.
+    let inst = pre
+        .build_jagua_instance_from_items(&base_items, n_sets, w, cde_cfg)
+        .unwrap();
+    let mut prob = SPProblem::new(inst).unwrap();
+    prob.restore(&sol);
+    let tracker = CollisionTracker::from_problem(&prob, pre.pieces.len());
+    let pc = &placed[0];
+    let tpl = &templates[pc.template_idx];
+    let excl: Vec<HazKey> = pc
+        .member_pks
+        .iter()
+        .filter_map(|pk| tracker.id_of_pk.get(pk).map(|&id| tracker.hkey_of_id[id]))
+        .collect();
+    let filter = ClusterFilter { excluded: &excl };
+    let cde = prob.layout().cde();
+    for m in &tpl.members {
+        let base_shape = prob.instance().item(m.type_idx).shape_cd();
+        let mut poly = base_shape.as_ref().clone();
+        let w_dt = cluster_member_world_dt(m.rel_dt, pc.cluster_dt);
+        poly.transform_from(base_shape.as_ref(), &w_dt.compose());
+        assert!(
+            !cde.detect_poly_collision(&poly, &filter),
+            "ClusterFilter must exclude same-cluster members at current valid pose"
+        );
+    }
+}
+
+#[test]
+fn test_relax_reduces_overlap_after_shrink() {
+    let input = ProblemInput::from_file(Path::new(r"d:\Project\Hackathon\dataset\train\set_000549.json")).unwrap();
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let cde_cfg = default_cde_config();
+    let base_items = pre
+        .build_jagua_items_case_a(cde_cfg, Some(0.001), Some((0.01, 0.01)))
+        .unwrap();
+    let inst = pre
+        .build_jagua_instance_from_items(&base_items, 4, pre.l_target_case_a() * 1.4, cde_cfg)
+        .unwrap();
+    let cache = PieceOrientCache::build(&pre, &inst, RotationPolicy::Axis8);
+    let (sol, cur_w) = construct_blf_layout(
+        &pre,
+        &inst,
+        &cache,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut prob = SPProblem::new(inst).unwrap();
+    prob.restore(&sol);
+    let actual_max_x = prob
+        .layout()
+        .placed_items()
+        .values()
+        .map(|pi| pi.shape().bbox().x_max)
+        .fold(0.0_f32, f32::max);
+    let tight_w = (actual_max_x + 0.5).min(cur_w);
+    prob.change_strip_width(tight_w).unwrap();
+    let shrunk_w = tight_w * 0.97;
+    shrink_strip_at_split(&mut prob, shrunk_w, tight_w * 0.5).unwrap();
+
+    let mut tracker = CollisionTracker::from_problem(&prob, pre.pieces.len());
+    assert!(tracker.total_loss > 0.0, "expected overlap after 3% shrink");
+    let before_loss = tracker.total_loss;
+    let weights = GlsWeights::new(tracker.n);
+
+    let accepted = relax_problem_in_place(
+        &mut prob,
+        &mut tracker,
+        &weights,
+        &cache,
+        RotationPolicy::Continuous3D,
+        shrunk_w,
+        pre.w_jagua_case_a(),
+        RelaxMode::ShrinkAssist,
+        40,
+    );
+
+    assert!(accepted, "expected ShrinkAssist relaxation to reduce overlap");
+    assert!(tracker.total_loss.is_finite());
+    assert!(
+        tracker.total_loss < before_loss,
+        "expected loss reduction: before={before_loss} after={}",
+        tracker.total_loss
+    );
+    for pi in prob.layout().placed_items().values() {
+        let dt = pi.d_transf();
+        assert!(dt.rotation().is_finite());
+        assert!(dt.translation().0.is_finite() && dt.translation().1.is_finite());
+    }
 }

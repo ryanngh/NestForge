@@ -438,6 +438,7 @@ pub fn construct_blf_layout(
     v_bias: VerticalBias,
     obj: BlfObjective,
     max_allowed_width: Option<f32>,
+    deadline: Option<Instant>,
 ) -> Result<Option<(SPSolution, f32)>> {
     let l_target = pre.l_target_case_a();
     let l_cap = match max_allowed_width {
@@ -455,6 +456,7 @@ pub fn construct_blf_layout(
         v_bias,
         obj,
         max_allowed_width,
+        deadline,
     )
 }
 
@@ -466,8 +468,9 @@ pub fn construct_blf_remaining(
     order: OrderStrategy,
     v_bias: VerticalBias,
     obj: BlfObjective,
+    deadline: Option<Instant>,
 ) -> Result<Option<(SPSolution, f32)>> {
-    construct_blf_remaining_inner(pre, prob, cache, order, v_bias, obj, None)
+    construct_blf_remaining_inner(pre, prob, cache, order, v_bias, obj, None, deadline)
 }
 
 fn construct_blf_remaining_inner(
@@ -478,6 +481,7 @@ fn construct_blf_remaining_inner(
     v_bias: VerticalBias,
     obj: BlfObjective,
     max_allowed_width: Option<f32>,
+    deadline: Option<Instant>,
 ) -> Result<Option<(SPSolution, f32)>> {
     let n_types = pre.pieces.len();
     for idx in 0..n_types {
@@ -500,6 +504,9 @@ fn construct_blf_remaining_inner(
         .map(|angs| vec![0usize; angs.len()])
         .collect();
 
+    let is_backfill = prob.n_placed_items() > 0;
+    let min_dx = if is_backfill { 6.0 } else { 15.0 };
+    let min_dy = if is_backfill { 5.0 } else { 12.0 };
     let mut y_grids_down: Vec<Vec<Vec<f32>>> = Vec::with_capacity(n_types);
     let mut y_grids_up: Vec<Vec<Vec<f32>>> = Vec::with_capacity(n_types);
     let mut step_sizes: Vec<Vec<(f32, f32)>> = Vec::with_capacity(n_types);
@@ -508,8 +515,8 @@ fn construct_blf_remaining_inner(
         let mut g_up = Vec::with_capacity(angs.len());
         let mut steps = Vec::with_capacity(angs.len());
         for ra in angs {
-            let dx = (ra.rot_bbox.width() * 0.25).clamp(15.0, 60.0);
-            let dy = (ra.rot_bbox.height() * 0.25).clamp(12.0, 45.0);
+            let dx = (ra.rot_bbox.width() * 0.25).clamp(min_dx, 60.0);
+            let dy = (ra.rot_bbox.height() * 0.25).clamp(min_dy, 45.0);
             let ty_min = -ra.rot_bbox.y_min + EPS_IN;
             let ty_max = w_jagua - ra.rot_bbox.y_max - EPS_IN;
             g_down.push(build_y_grid(ty_min, ty_max, dy, false));
@@ -533,6 +540,9 @@ fn construct_blf_remaining_inner(
         let angs = &cache.angles_by_type[type_idx];
 
         for copy_i in 0..qty {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(None);
+            }
             let top_down = match v_bias {
                 VerticalBias::BottomLeft => false,
                 VerticalBias::TopLeft => true,
@@ -544,6 +554,9 @@ fn construct_blf_remaining_inner(
             for attempt in 0..3 {
                 let cde = prob.layout().cde();
                 for (angle_idx, ra) in angs.iter().enumerate() {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Ok(None);
+                    }
                     let Some(bounds) = translation_bounds(ra.rot_bbox, l_cap, w_jagua) else {
                         continue;
                     };
@@ -571,6 +584,9 @@ fn construct_blf_remaining_inner(
                     let mut all_hits: Vec<f32> = Vec::new();
 
                     loop {
+                        if col.is_multiple_of(8) && deadline.is_some_and(|d| Instant::now() >= d) {
+                            return Ok(None);
+                        }
                         let tx_col = tx_min + (col as f32) * dx;
                         if tx_col > tx_upper {
                             break;
@@ -751,6 +767,7 @@ pub fn find_initial_n0(
             VerticalBias::BottomLeft,
             BlfObjective::MinXMax,
             Some(l_target),
+            Some(deadline),
         )? && w <= l_target
             && let Some((out, rep)) = export_and_verify_case_a(pre, &sol, mid)?
         {
@@ -791,7 +808,7 @@ pub fn find_initial_n0(
                 .par_iter()
                 .map(|&(use_axis4, ord, bias, obj)| {
                     let cache = if use_axis4 { &axis4_cache } else { &step90_cache };
-                    construct_blf_layout(pre, &inst, cache, ord, bias, obj, None)
+                    construct_blf_layout(pre, &inst, cache, ord, bias, obj, None, Some(deadline))
                 })
                 .collect()
         });
@@ -801,21 +818,27 @@ pub fn find_initial_n0(
         let mut shortest_any: Option<(SPSolution, f32)> = None;
         for (idx, res) in results.into_iter().enumerate() {
             let is_axis4 = probe_configs[idx].0;
-            if let Some((sol, w)) = res? {
-                if w <= l_target
-                    && let Some((out, rep)) = export_and_verify_case_a(pre, &sol, n_probe)?
-                {
-                    best_n = n_probe;
-                    best_solution = out;
-                    best_report = rep;
-                    promoted = true;
-                    break;
+            match res {
+                Ok(Some((sol, w))) => {
+                    if w <= l_target
+                        && let Some((out, rep)) = export_and_verify_case_a(pre, &sol, n_probe)?
+                    {
+                        best_n = n_probe;
+                        best_solution = out;
+                        best_report = rep;
+                        promoted = true;
+                        break;
+                    }
+                    if !is_axis4 && shortest_step90.as_ref().is_none_or(|(_, sw)| w < *sw) {
+                        shortest_step90 = Some((sol.clone(), w));
+                    }
+                    if shortest_any.as_ref().is_none_or(|(_, sw)| w < *sw) {
+                        shortest_any = Some((sol, w));
+                    }
                 }
-                if !is_axis4 && shortest_step90.as_ref().is_none_or(|(_, sw)| w < *sw) {
-                    shortest_step90 = Some((sol.clone(), w));
-                }
-                if shortest_any.as_ref().is_none_or(|(_, sw)| w < *sw) {
-                    shortest_any = Some((sol, w));
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("WARNING: constructive probe {idx} failed at n={n_probe}: {e}");
                 }
             }
         }
