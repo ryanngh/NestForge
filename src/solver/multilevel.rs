@@ -25,7 +25,8 @@ use crate::model::{PieceShape, SolutionOutput};
 use crate::preprocess::{PreprocessedProblem, default_cde_config};
 use crate::solver::constructive::{
     BlfObjective, EPS_IN, OrderStrategy, PieceOrientCache, RotationPolicy, VerticalBias,
-    construct_blf_remaining, export_and_verify_case_a, rotated_bbox_fast, translation_bounds,
+    cancelled, construct_blf_remaining, export_and_verify_case_a, rotated_bbox_fast, should_abort,
+    translation_bounds,
 };
 use crate::solver::gls::{
     CollisionTracker, GlsWeights, PoleSoA, adaptive_coordinate_descent, container_overlap_penalty,
@@ -1798,7 +1799,7 @@ pub fn construct_cluster_blf(
     let mut placed_clusters: Vec<PlacedCluster> = Vec::with_capacity(chosen.len());
 
     for &tpl_idx in &chosen {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if should_abort(deadline) {
             return Ok(None);
         }
         let views = &views_by_tpl[tpl_idx];
@@ -1903,7 +1904,7 @@ pub fn construct_cluster_blf(
                         if bracket.is_none() {
                             let mut c_col = col;
                             while c_col < 10000 {
-                                if c_col.is_multiple_of(8) && deadline.is_some_and(|d| Instant::now() >= d) {
+                                if c_col.is_multiple_of(8) && should_abort(deadline) {
                                     return Ok(None);
                                 }
                                 let tx_col = tx_min + (c_col as f32) * dx;
@@ -1993,7 +1994,7 @@ pub fn construct_cluster_blf(
 
                 let mut y_hits = Vec::new();
                 while !clean_col_found {
-                    if col.is_multiple_of(8) && deadline.is_some_and(|d| Instant::now() >= d) {
+                    if col.is_multiple_of(8) && should_abort(deadline) {
                         return Ok(None);
                     }
                     let tx_col = tx_min + (col as f32) * dx;
@@ -2383,7 +2384,7 @@ pub fn macro_gls_refine(
         while !solved && no_imprv < 35 && Instant::now() < deadline {
             rng.shuffle(&mut c_order);
             for &ci in &c_order {
-                if Instant::now() >= deadline {
+                if cancelled() || Instant::now() >= deadline {
                     break;
                 }
                 let cl_loss: f32 = clusters[ci]
