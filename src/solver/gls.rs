@@ -5,7 +5,10 @@
 //! rollback, exact rigid-POI large-pair swap disruption, and cooperative multi-thread sweeps.
 
 use std::f32::consts::PI;
-use std::sync::OnceLock;
+use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -42,29 +45,82 @@ pub(crate) fn trace_enabled() -> bool {
     *TRACE.get_or_init(|| std::env::var_os("NESTFORGE_TRACE").is_some())
 }
 
+pub struct LevelMeta {
+    pub l_target: f32,
+    pub init_w: f32,
+    pub deadline: Instant,
+    pub enable_bailout: bool,
+    pub util_eff: f32,
+    pub weighted_solidity: f32,
+    pub tile_period_ratio: f32,
+    pub total_pieces: usize,
+    pub n_try: usize,
+}
+
+#[derive(Clone, Copy)]
+struct TrajSample {
+    elapsed_s: f32,
+    rem_s: f32,
+    ratio: f32,
+    init_ratio: f32,
+    stall_s: f32,
+    vel_10s: f32,
+    min_loss: f32,
+    util_eff: f32,
+    solidity: f32,
+    tile_ratio: f32,
+    total_pieces: usize,
+    n_try: usize,
+}
+
+// ponytail: 13-param asymmetric-loss (20x) logistic bailout compiled as const weights instead of 20K-param MLP/GBDT; add nonlinear model only if linear OOF misses >15% bailout savings.
+const PA2_TAU: f32 = 0.547434_f32;
+const PA2_B: f32 = 6.32943_f32;
+const PA2_W: [f32; 12] = [
+    -0.372363_f32, // elapsed_s/110
+    0.579398_f32,  // rem_s/110
+    -9.96648_f32,  // ratio_excess
+    -9.04184_f32,  // init_ratio_excess
+    1.47986_f32,   // progress_frac
+    -0.137438_f32, // stall_s/110
+    1.23502_f32,   // vel_10s
+    -0.98916_f32,  // log_min_loss/15
+    -12.2495_f32,  // util_eff
+    2.84906_f32,   // solidity
+    -0.868031_f32, // tile_ratio_excess
+    2.24044_f32,   // log_pieces/7
+];
+
 pub struct GlobalLevelProgress {
     start: Instant,
-    l_target: f32,
-    enable_bailout: bool,
+    meta: LevelMeta,
     best_w_bits: AtomicU32,
+    min_loss_bits: AtomicU32,
     last_imprv_ms: AtomicU64,
+    last_sample_ms: AtomicU64,
+    vel_10s_bits: AtomicU32,
     bail_flag: AtomicBool,
+    traj: Mutex<Vec<TrajSample>>,
 }
 
 impl GlobalLevelProgress {
-    pub fn new(l_target: f32, init_w: f32, enable_bailout: bool) -> Self {
-        let safe_w = if init_w.is_finite() {
-            init_w
+    pub fn new(mut meta: LevelMeta) -> Self {
+        let safe_w = if meta.init_w.is_finite() {
+            meta.init_w
         } else {
-            l_target * 2.0
+            meta.l_target * 2.0
         };
+        meta.init_w = safe_w;
         Self {
             start: Instant::now(),
-            l_target,
-            enable_bailout,
+            meta,
             best_w_bits: AtomicU32::new(safe_w.to_bits()),
+            min_loss_bits: AtomicU32::new(f32::INFINITY.to_bits()),
             last_imprv_ms: AtomicU64::new(0),
+            last_sample_ms: AtomicU64::new(0),
+            vel_10s_bits: AtomicU32::new(0.0_f32.to_bits()),
             bail_flag: AtomicBool::new(false),
+            traj: Mutex::new(Vec::with_capacity(64)),
         }
     }
 
@@ -85,9 +141,11 @@ impl GlobalLevelProgress {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    if w <= prev_w * 0.9985 || w <= self.l_target {
+                    if w <= prev_w * 0.9985 || w <= self.meta.l_target {
                         self.last_imprv_ms
                             .fetch_max(self.start.elapsed().as_millis() as u64, Ordering::AcqRel);
+                        self.min_loss_bits
+                            .store(f32::INFINITY.to_bits(), Ordering::Release);
                     }
                     break;
                 }
@@ -96,31 +154,180 @@ impl GlobalLevelProgress {
         }
     }
 
+    pub fn report_loss(&self, loss: f32) {
+        if !loss.is_finite() || loss <= 0.0 {
+            return;
+        }
+        let mut cur_bits = self.min_loss_bits.load(Ordering::Acquire);
+        loop {
+            let prev = f32::from_bits(cur_bits);
+            if loss >= prev {
+                break;
+            }
+            match self.min_loss_bits.compare_exchange_weak(
+                cur_bits,
+                loss.to_bits(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_bits = actual,
+            }
+        }
+    }
+
+    fn maybe_sample(&self, elapsed_ms: u64, best_w: f32, stall_ms: u64) -> f32 {
+        let prev = self.last_sample_ms.load(Ordering::Acquire);
+        if elapsed_ms >= prev.saturating_add(2_000)
+            && self
+                .last_sample_ms
+                .compare_exchange(prev, elapsed_ms, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let elapsed_s = elapsed_ms as f32 / 1000.0;
+            let rem_s = self
+                .meta
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32();
+            let ratio = best_w / self.meta.l_target;
+            let init_ratio = self.meta.init_w / self.meta.l_target;
+            let stall_s = stall_ms as f32 / 1000.0;
+            let raw_loss = f32::from_bits(self.min_loss_bits.load(Ordering::Acquire));
+            let min_loss = if raw_loss.is_finite() { raw_loss } else { 0.0 };
+
+            let mut traj = self.traj.lock().unwrap_or_else(|p| p.into_inner());
+            let vel_10s = if traj.len() >= 5 {
+                let old = &traj[traj.len() - 5];
+                let dt = (elapsed_s - old.elapsed_s).max(1.0);
+                ((old.ratio - ratio) * (10.0 / dt)).max(0.0)
+            } else {
+                ((init_ratio - ratio) * (10.0 / elapsed_s.max(2.0))).max(0.0)
+            };
+            self.vel_10s_bits.store(vel_10s.to_bits(), Ordering::Release);
+            traj.push(TrajSample {
+                elapsed_s,
+                rem_s,
+                ratio,
+                init_ratio,
+                stall_s,
+                vel_10s,
+                min_loss,
+                util_eff: self.meta.util_eff,
+                solidity: self.meta.weighted_solidity,
+                tile_ratio: self.meta.tile_period_ratio,
+                total_pieces: self.meta.total_pieces,
+                n_try: self.meta.n_try,
+            });
+            return vel_10s;
+        }
+        f32::from_bits(self.vel_10s_bits.load(Ordering::Acquire))
+    }
+
+    pub fn flush_pa2_log(&self, solved: bool) {
+        let Some(path) = std::env::var_os("NESTFORGE_PA2_LOG") else {
+            return;
+        };
+        let solve_elapsed_s = self.start.elapsed().as_secs_f32();
+        let pid = std::process::id();
+        let traj = self.traj.lock().unwrap_or_else(|p| p.into_inner());
+        if traj.is_empty() {
+            return;
+        }
+        let mut buf = String::with_capacity(traj.len() * 220);
+        for s in traj.iter() {
+            let _ = writeln!(
+                buf,
+                "{{\"pid\":{pid},\"n_try\":{},\"total_pieces\":{},\"elapsed_s\":{:.3},\"rem_s\":{:.3},\"ratio\":{:.6},\"init_ratio\":{:.6},\"stall_s\":{:.3},\"vel_10s\":{:.6},\"min_loss\":{:.3},\"util_eff\":{:.6},\"solidity\":{:.6},\"tile_ratio\":{:.6},\"solved\":{},\"solve_elapsed_s\":{:.3}}}",
+                s.n_try,
+                s.total_pieces,
+                s.elapsed_s,
+                s.rem_s,
+                s.ratio,
+                s.init_ratio,
+                s.stall_s,
+                s.vel_10s,
+                s.min_loss,
+                s.util_eff,
+                s.solidity,
+                s.tile_ratio,
+                solved,
+                solve_elapsed_s
+            );
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = file.write_all(buf.as_bytes());
+        }
+    }
+
     #[inline]
     pub fn is_bailed(&self) -> bool {
         self.bail_flag.load(Ordering::Acquire)
+    }
+
+    fn pa2_solve_prob(&self, elapsed_ms: u64, best_w: f32, stall_ms: u64, vel_10s: f32) -> f32 {
+        let elapsed_s = elapsed_ms as f32 / 1000.0;
+        let rem_s = self
+            .meta
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f32();
+        let ratio = best_w / self.meta.l_target;
+        let init_ratio = self.meta.init_w / self.meta.l_target;
+        let denom = (init_ratio - 1.0).max(1e-3);
+        let stall_s = stall_ms as f32 / 1000.0;
+        let raw_loss = f32::from_bits(self.min_loss_bits.load(Ordering::Acquire));
+        let min_loss = if raw_loss.is_finite() {
+            raw_loss.max(0.0)
+        } else {
+            0.0
+        };
+        let f = [
+            elapsed_s / 110.0,
+            rem_s / 110.0,
+            (ratio - 1.0).clamp(0.0, 0.5),
+            (init_ratio - 1.0).clamp(0.0, 0.5),
+            ((init_ratio - ratio) / denom).clamp(0.0, 1.0),
+            stall_s / 110.0,
+            vel_10s.clamp(0.0, 0.2),
+            (min_loss + 1.0).ln() / 15.0,
+            self.meta.util_eff,
+            self.meta.weighted_solidity,
+            (self.meta.tile_period_ratio - 1.0).clamp(-0.1, 0.5),
+            (self.meta.total_pieces.max(1) as f32).ln() / 7.0,
+        ];
+        let mut z = PA2_B;
+        for i in 0..12 {
+            z += PA2_W[i] * f[i];
+        }
+        1.0 / (1.0 + (-z.clamp(-40.0, 40.0)).exp())
     }
 
     pub fn should_stop(&self, solved_flag: &AtomicBool) -> bool {
         if solved_flag.load(Ordering::Acquire) || self.is_bailed() {
             return true;
         }
-        if !self.enable_bailout {
-            return false;
-        }
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
         let last_ms = self.last_imprv_ms.load(Ordering::Acquire);
         let stall_ms = elapsed_ms.saturating_sub(last_ms);
         let best_w = f32::from_bits(self.best_w_bits.load(Ordering::Acquire));
-        let ratio = best_w / self.l_target;
-        if ratio > 1.018
+        let ratio = best_w / self.meta.l_target;
+        let vel_10s = self.maybe_sample(elapsed_ms, best_w, stall_ms);
+        if !self.meta.enable_bailout {
+            return false;
+        }
+        let pa2_p = self.pa2_solve_prob(elapsed_ms, best_w, stall_ms, vel_10s);
+        let pa2_bail =
+            elapsed_ms >= 14_000 && stall_ms >= 8_000 && ratio > 1.012 && pa2_p < PA2_TAU;
+        let fallback_bail = ratio > 1.018
             && ((elapsed_ms >= 18_000 && stall_ms >= 10_000 && ratio > 1.09)
                 || (elapsed_ms >= 32_000 && stall_ms >= 18_000 && ratio > 1.045)
-                || (elapsed_ms >= 55_000 && stall_ms >= 30_000 && ratio > 1.018))
-        {
+                || (elapsed_ms >= 55_000 && stall_ms >= 30_000 && ratio > 1.018));
+        let ratio_bail = elapsed_ms >= 8_000 && ratio > 1.03;
+        if pa2_bail || fallback_bail || ratio_bail {
             if !self.bail_flag.swap(true, Ordering::AcqRel) && trace_enabled() {
                 eprintln!(
-                    "[BAIL] elapsed={:.1}s stall={:.1}s best_w={best_w:.1} (ratio={ratio:.4})",
+                    "[BAIL] elapsed={:.1}s stall={:.1}s best_w={best_w:.1} (ratio={ratio:.4} pa2_p={pa2_p:.4})",
                     elapsed_ms as f64 / 1000.0,
                     stall_ms as f64 / 1000.0
                 );
@@ -1552,6 +1759,7 @@ fn separate_gls_coop(
     let mut min_loss_sol = master_prob.save();
     let mut min_loss_snap = master_tracker.save_snapshot();
     let mut min_loss = master_tracker.total_loss;
+    progress.report_loss(min_loss);
 
     let mut n_strikes = 0usize;
     let mut n_iter = 0usize;
@@ -1665,6 +1873,7 @@ fn separate_gls_coop(
                     n_iter_no_imprv = 0;
                 }
                 min_loss = loss;
+                progress.report_loss(min_loss);
                 min_loss_sol = master_prob.save();
                 min_loss_snap = master_tracker.save_snapshot();
             } else {
@@ -2218,4 +2427,71 @@ pub fn run_gls_team(
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ratio_bail_only_cuts_levels_far_from_target() {
+        let flag = AtomicBool::new(false);
+        let mk = |init_w: f32| {
+            let mut p = GlobalLevelProgress::new(LevelMeta {
+                l_target: 1000.0,
+                init_w,
+                deadline: Instant::now() + Duration::from_secs(90),
+                enable_bailout: true,
+                util_eff: 0.80,
+                weighted_solidity: 0.90,
+                tile_period_ratio: 1.02,
+                total_pieces: 400,
+                n_try: 15,
+            });
+            p.start = Instant::now().checked_sub(Duration::from_secs(9)).unwrap();
+            p
+        };
+        assert!(mk(1040.0).should_stop(&flag));
+        assert!(!mk(1019.0).should_stop(&flag));
+    }
+
+    #[test]
+    fn pa2_bailout_distinguishes_converging_vs_stalled_hard_level() {
+        let solved_flag = AtomicBool::new(false);
+        let easy = GlobalLevelProgress::new(LevelMeta {
+            l_target: 1000.0,
+            init_w: 1030.0,
+            deadline: Instant::now() + Duration::from_secs(90),
+            enable_bailout: true,
+            util_eff: 0.78,
+            weighted_solidity: 0.90,
+            tile_period_ratio: 1.02,
+            total_pieces: 400,
+            n_try: 15,
+        });
+        assert!(!easy.should_stop(&solved_flag));
+        let p_easy = easy.pa2_solve_prob(16_000, 1010.0, 2_000, 0.02);
+        assert!(p_easy > PA2_TAU, "expected converging p_easy > tau, got {p_easy}");
+
+        let mut hard = GlobalLevelProgress::new(LevelMeta {
+            l_target: 1000.0,
+            init_w: 1120.0,
+            deadline: Instant::now() + Duration::from_secs(80),
+            enable_bailout: true,
+            util_eff: 0.90,
+            weighted_solidity: 0.80,
+            tile_period_ratio: 1.25,
+            total_pieces: 350,
+            n_try: 20,
+        });
+        hard.report_width(1080.0);
+        hard.report_loss(2500.0);
+        let p_hard = hard.pa2_solve_prob(30_000, 1080.0, 20_000, 0.0);
+        assert!(p_hard < PA2_TAU, "expected stalled hard p_hard < tau, got {p_hard}");
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(30)) {
+            hard.start = past;
+            hard.last_imprv_ms.store(10_000, Ordering::Release);
+            assert!(hard.should_stop(&solved_flag));
+        }
+    }
 }

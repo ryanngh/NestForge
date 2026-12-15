@@ -88,3 +88,34 @@ Chạy `batch <IN_DIR> <OUT_DIR>` sẽ tự động xuất **cùng lúc**:
 # Kiểm tra 1 file
 .\target\release\nestforge.exe verify in_rand\set_000294.json out_rand\set_000294.json
 ```
+
+---
+
+## 5. Cấu trúc `dataset/` & PA2 Adaptive Early-Bailout (Bật mặc định)
+
+### 5.1. Cây thư mục Train / Test (đã tách sạch 0% trùng lặp)
+```text
+dataset/
+├── train/
+│   ├── in_remaining/   # Đề TRAIN sạch còn lại (0% trùng test)
+│   └── out_clean/      # Nghiệm TRAIN sạch đã giải (0% trùng test)
+└── test/
+    ├── val_30/         # 30 file TEST chuẩn khóa cứng (val_benchmark_30)
+    └── val_100/        # 100 file TEST mở rộng khóa cứng (val_100)
+```
+
+### 5.2. Chạy thi Battle (`NestForge v3 + PA2`)
+PA2 (**Adaptive Early-Bailout**, mô hình hồi quy logistic 12 đặc trưng huấn luyện bất đối xứng `20×` tại `ai_train/train_pa2.py`) đã được **nhúng cứng 13 hằng số trực tiếp trong `src/solver/gls.rs`** và **tự động bật mặc định** (không cần file model rời bên ngoài, giảm `-35.4%` tổng thời gian chạy với `0` set bị mất trên `val_30` & `val_100`).
+
+```powershell
+# Chạy 1 file thi (Windows 16 luồng)
+.\target\release\nestforge.exe solve <INPUT_JSON> <OUTPUT_JSON> --time 110 --threads 16
+
+# Chạy cả thư mục đề thi (tuần tự từng file, mỗi file ăn trọn 16 luồng)
+.\target\release\nestforge.exe batch <INPUT_DIR> <OUTPUT_DIR> --time 110 --threads 16
+
+# Tắt PA2 early-bailout nếu muốn chạy kịch kim toàn bộ --time
+.\target\release\nestforge.exe solve <INPUT_JSON> <OUTPUT_JSON> --time 110 --threads 16 --no-bailout
+```
+
+*(Thử nghiệm PA1 DeepSets+MLP 113K đã được lưu trữ đầy đủ trên nhánh git `archive/pa1`.)*

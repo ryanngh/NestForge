@@ -15,6 +15,12 @@ rand*.csv
 # Logs
 *.log
 
+# PA1 AI training artifacts & Python venv
+ai_train/.venv/
+ai_train/__pycache__/
+ai_train/data/
+ai_train/checkpoints/
+
 # IDE & Editor
 .idea/
 .vscode/

@@ -1,7 +1,9 @@
 //! Step 1: Fast Constructive Placer (2-tier CDE BLF + warm-start + multi-order + binary search).
 
+use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
@@ -19,6 +21,24 @@ use crate::export::{build_solution_output, extract_poses_from_jagua_solution};
 use crate::model::{PieceShape, SolutionOutput};
 use crate::preprocess::{PreprocessedProblem, default_cde_config};
 use crate::solver::rng::FastRng;
+
+thread_local! {
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+pub fn set_cancel_flag(flag: Arc<AtomicBool>) {
+    CANCEL.with(|c| *c.borrow_mut() = Some(flag));
+}
+
+#[inline]
+pub fn cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
+}
+
+#[inline]
+pub fn should_abort(deadline: Option<Instant>) -> bool {
+    cancelled() || deadline.is_some_and(|d| Instant::now() >= d)
+}
 
 pub const EPS_IN: f32 = 2e-3;
 const TWO_PI: f32 = 2.0 * PI;
@@ -540,7 +560,7 @@ fn construct_blf_remaining_inner(
         let angs = &cache.angles_by_type[type_idx];
 
         for copy_i in 0..qty {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            if should_abort(deadline) {
                 return Ok(None);
             }
             let top_down = match v_bias {
@@ -554,7 +574,7 @@ fn construct_blf_remaining_inner(
             for attempt in 0..3 {
                 let cde = prob.layout().cde();
                 for (angle_idx, ra) in angs.iter().enumerate() {
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                    if should_abort(deadline) {
                         return Ok(None);
                     }
                     let Some(bounds) = translation_bounds(ra.rot_bbox, l_cap, w_jagua) else {
@@ -584,7 +604,7 @@ fn construct_blf_remaining_inner(
                     let mut all_hits: Vec<f32> = Vec::new();
 
                     loop {
-                        if col.is_multiple_of(8) && deadline.is_some_and(|d| Instant::now() >= d) {
+                        if col.is_multiple_of(8) && should_abort(deadline) {
                             return Ok(None);
                         }
                         let tx_col = tx_min + (col as f32) * dx;

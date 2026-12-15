@@ -6,7 +6,7 @@ pub mod relax;
 pub mod rng;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,9 +19,9 @@ use crate::model::SolutionOutput;
 use crate::preprocess::{PreprocessedProblem, default_cde_config};
 use crate::solver::constructive::{
     BlfObjective, OrderStrategy, PieceOrientCache, RotationPolicy, VerticalBias,
-    construct_blf_layout, export_and_verify_case_a, find_initial_n0,
+    construct_blf_layout, export_and_verify_case_a, find_initial_n0, set_cancel_flag,
 };
-use crate::solver::gls::{GlobalLevelProgress, run_gls_team, trace_enabled};
+use crate::solver::gls::{GlobalLevelProgress, LevelMeta, run_gls_team, trace_enabled};
 use crate::solver::multilevel::{
     MultilevelResult, build_multilevel_clusters_and_promote, construct_cluster_blf,
     macro_gls_refine,
@@ -671,8 +671,27 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
             let level_cluster_ws: Option<SPSolution> = cached_cluster_next_sol
                 .take()
                 .and_then(|(cn, sol)| if cn == n_try { Some(sol) } else { None });
-            let solved_flag = AtomicBool::new(false);
-            let progress = GlobalLevelProgress::new(l_target, base_blf_w, cfg.enable_early_bailout);
+            let solved_flag = Arc::new(AtomicBool::new(false));
+            let tile_period_ratio = tile_pool
+                .iter()
+                .map(|t| t.period_per_set * (n_try as f32) / l_target)
+                .fold(f32::INFINITY, f32::min);
+            let tile_period_ratio = if tile_period_ratio.is_finite() {
+                tile_period_ratio
+            } else {
+                1.5
+            };
+            let progress = GlobalLevelProgress::new(LevelMeta {
+                l_target,
+                init_w: base_blf_w,
+                deadline: search_deadline,
+                enable_bailout: cfg.enable_early_bailout,
+                util_eff: pre.util_eff(n_try) as f32,
+                weighted_solidity: weighted_solidity as f32,
+                tile_period_ratio,
+                total_pieces,
+                n_try,
+            });
             let winner: Mutex<Option<(SolutionOutput, CheckReport)>> = Mutex::new(None);
             let first_blf_tid = teams.iter().position(|t| t.init_source == InitSource::Blf);
             let has_oblique_cluster = cluster_pool.iter().any(|tpl| {
@@ -709,6 +728,7 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                     scope.spawn(move || {
                         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             || -> Result<()> {
+                                set_cancel_flag(Arc::clone(solved_flag));
                                 if solved_flag.load(Ordering::Acquire)
                                     || Instant::now() >= search_deadline
                                 {
@@ -863,6 +883,9 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                                     }
                                 }
 
+                                if solved_flag.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
                                 let Some(init_sol) = init_sol_opt else {
                                     return Ok(());
                                 };
@@ -950,7 +973,9 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                 eprintln!("WARNING: team failed at n={n_try}: {msg}");
             }
 
-            if let Some((out, rep)) = winner.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            let winner_opt = winner.into_inner().unwrap_or_else(|p| p.into_inner());
+            progress.flush_pa2_log(winner_opt.is_some());
+            if let Some((out, rep)) = winner_opt {
                 best_n = n_try;
                 best_solution = out;
                 best_report = rep;
