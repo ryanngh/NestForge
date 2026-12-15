@@ -10,9 +10,10 @@ Yêu cầu: đã cài [Rust](https://rustup.rs/) (`cargo` / `rustc`).
 
 ### Windows (PowerShell)
 ```powershell
+$env:RUSTFLAGS="-C target-cpu=native"
 cargo build --release
 ```
-File chạy: `.\target\release\nestforge.exe`
+File chạy: `.\target\release\nestforge.exe` *(khuyến nghị bật `target-cpu=native` để tận dụng AVX2/FMA như Mac/Linux)*
 
 ### MacBook (Apple Silicon M1–M5) / Linux
 ```bash
@@ -22,39 +23,39 @@ File chạy: `./target/release/nestforge`
 
 ---
 
-## 2. Bốc Random `<K>` File Từ `train/`
+## 2. Bốc Random `<K>` File Từ `dataset/dataset/`
 
-Thay `<K>` bằng số file muốn test (ví dụ `30` hoặc `100`):
+Thay `<K>` bằng số file muốn test (hoặc dùng luôn bộ cố định ở `dataset/test/val_30` và `dataset/test/val_100`):
 
 ### Windows (PowerShell)
 ```powershell
 New-Item -ItemType Directory -Force -Path in_rand, out_rand | Out-Null
-Get-ChildItem train\*.json | Get-Random -Count <K> | Copy-Item -Destination in_rand\
+Get-ChildItem dataset\dataset\*.json | Get-Random -Count <K> | Copy-Item -Destination in_rand\
 ```
 *(Muốn cố định bộ random để đối chiếu giữa 2 máy: thêm `-SetSeed 42` sau `Get-Random -Count <K>`.)*
 
 ### MacBook / Linux
 ```bash
 mkdir -p in_rand out_rand
-python3 -c "import glob, random, shutil; random.seed(42); [shutil.copy(f, 'in_rand/') for f in random.sample(sorted(glob.glob('train/*.json')), <K>)]"
+python3 -c "import glob, random, shutil; random.seed(42); [shutil.copy(f, 'in_rand/') for f in random.sample(sorted(glob.glob('dataset/dataset/*.json')), <K>)]"
 ```
 
 ---
 
-## 3. Hướng dẫn Chạy (Set `--time`, `--threads`, Xuất cả JSON & CSV)
+## 3. Hướng dẫn Chạy Tối Ưu (Set `--time`, `--threads`, Xuất cả JSON & CSV)
 
-> **Gợi ý chọn tham số:**
-> - `--time`: thời gian tối đa mỗi file (thi thật: `110`, test nhanh: `30`).
-> - `--threads`: **Windows 8C/16T** dùng `16`; **MacBook M5 10-core** dùng `10` (đúng số nhân vật lý).
+> **Gợi ý chọn tham số tối ưu:**
+> - **Chạy thi / lấy điểm `n` cao nhất (khuyến nghị):** chạy tuần tự 1 file/lượt với `--time 110` và ăn trọn số luồng máy (**Windows 8C/16T:** `--threads 16`; **MacBook M5 10-core:** `--threads 10`). Với tối ưu bailout mặc định, thời gian thực tế chỉ ~30s/file trên `val_30` nhưng đạt `461` bộ (cao hơn `460` khi chạy 4 luồng).
+> - **Benchmark nhanh nhiều file:** giảm `--time 30` và chia `--threads 4 --jobs 4` (Windows) hoặc `--threads 5 --jobs 2` (Mac).
 
 ### 3.1. Chạy 1 file → xuất JSON vào folder
 ```powershell
-# Windows
-.\target\release\nestforge.exe train\set_000294.json out_rand\set_000294.json --time 110 --threads 16
+# Windows (tối ưu thi thật)
+.\target\release\nestforge.exe dataset\test\val_30\set_000294.json out_rand\set_000294.json --time 110 --threads 16
 ```
 ```bash
-# MacBook
-./target/release/nestforge train/set_000294.json out_rand/set_000294.json --time 110 --threads 10
+# MacBook (tối ưu thi thật)
+./target/release/nestforge dataset/test/val_30/set_000294.json out_rand/set_000294.json --time 110 --threads 10
 ```
 
 ### 3.2. Chạy cả folder → tự động xuất cả JSON lẫn `results.csv` vào trong `out_rand/`
@@ -64,20 +65,20 @@ Chạy `batch <IN_DIR> <OUT_DIR>` sẽ tự động xuất **cùng lúc**:
 
 #### Windows (PowerShell)
 ```powershell
-# Chạy tuần tự từng file (mỗi file ăn full 16 luồng — giống thi thật)
-.\target\release\nestforge.exe batch in_rand out_rand --time 110 --threads 16
+# Tối ưu chất lượng (chạy tuần tự từng file, mỗi file ăn full 16 luồng — giống thi thật)
+.\target\release\nestforge.exe batch dataset\test\val_30 out_rand --time 110 --threads 16
 
-# Hoặc chạy song song 4 file cùng lúc cho nhanh
-.\target\release\nestforge.exe batch in_rand out_rand --time 110 --threads 4 --jobs 4
+# Benchmark nhanh song song 4 file cùng lúc
+.\target\release\nestforge.exe batch dataset\test\val_100 out_rand --time 30 --threads 4 --jobs 4
 ```
 
 #### MacBook (M5 10-core) / Linux
 ```bash
-# Chạy tuần tự từng file (full 10 nhân — giống thi thật)
-./target/release/nestforge batch in_rand out_rand --time 110 --threads 10
+# Tối ưu chất lượng (tuần tự từng file, full 10 nhân — giống thi thật)
+./target/release/nestforge batch dataset/test/val_30 out_rand --time 110 --threads 10
 
-# Hoặc chạy song song 2 file cùng lúc cho nhanh
-./target/release/nestforge batch in_rand out_rand --time 110 --threads 5 --jobs 2
+# Benchmark nhanh song song 2 file cùng lúc
+./target/release/nestforge batch dataset/test/val_100 out_rand --time 30 --threads 5 --jobs 2
 ```
 *(Có thể thêm `--out-csv <tên.csv>` để đổi tên file CSV, hoặc `--out-md <tên.md>` nếu muốn xuất thêm bảng Markdown.)*
 
@@ -86,35 +87,44 @@ Chạy `batch <IN_DIR> <OUT_DIR>` sẽ tự động xuất **cùng lúc**:
 ## 4. Hậu kiểm Output JSON (`verify`)
 ```powershell
 # Kiểm tra 1 file
-.\target\release\nestforge.exe verify in_rand\set_000294.json out_rand\set_000294.json
+.\target\release\nestforge.exe verify dataset\test\val_30\set_000294.json out_rand\set_000294.json
 ```
 
 ---
 
-## 5. Cấu trúc `dataset/` & PA2 Adaptive Early-Bailout (Bật mặc định)
+## 5. Cấu trúc `dataset/` & Tối Ưu Tốc Độ Mặc Định
 
 ### 5.1. Cây thư mục Train / Test (đã tách sạch 0% trùng lặp)
 ```text
 dataset/
+├── dataset/            # Toàn bộ 1000 file gốc (set_000000..000999)
 ├── train/
+│   ├── 800/            # Tập train 800
 │   ├── in_remaining/   # Đề TRAIN sạch còn lại (0% trùng test)
 │   └── out_clean/      # Nghiệm TRAIN sạch đã giải (0% trùng test)
-└── test/
-    ├── val_30/         # 30 file TEST chuẩn khóa cứng (val_benchmark_30)
-    └── val_100/        # 100 file TEST mở rộng khóa cứng (val_100)
+├── test/
+│   ├── val_30/         # 30 file TEST chuẩn khóa cứng (val_benchmark_30)
+│   ├── val_100/        # 100 file TEST mở rộng khóa cứng (val_100)
+│   └── val_130/        # 129 file TEST gộp
+├── output_AI_PA1/      # Kết quả tham chiếu PA1
+├── output_AI_PA2/      # Kết quả tham chiếu PA2
+└── output_nonAI/       # Kết quả tham chiếu non-AI
 ```
 
-### 5.2. Chạy thi Battle (`NestForge v3 + PA2`)
-PA2 (**Adaptive Early-Bailout**, mô hình hồi quy logistic 12 đặc trưng huấn luyện bất đối xứng `20×` tại `ai_train/train_pa2.py`) đã được **nhúng cứng 13 hằng số trực tiếp trong `src/solver/gls.rs`** và **tự động bật mặc định** (không cần file model rời bên ngoài, giảm `-35.4%` tổng thời gian chạy với `0` set bị mất trên `val_30` & `val_100`).
+### 5.2. Chạy thi Battle (`PA2 + ratio_bail 1.03 + cancel-on-win`)
+Cả 3 tối ưu dưới đây đều **bật mặc định** trong binary release (không cần model ngoài hay env var):
+1. **PA2 Adaptive Early-Bailout:** mô hình logistic 12 đặc trưng (train tại `ai_train/train_pa2.py`) nhúng cứng 13 hằng số trong `src/solver/gls.rs`.
+2. **`ratio_bail` (`t >= 8s && ratio > 1.03`):** cắt sớm các mức `n` còn cách xa mục tiêu (`-15.1%` tổng thời gian trên `val_30` 110s với `0` file tụt `n`; `-15.4%` trên `val_100` 30s).
+3. **Hủy dựng nghiệm sớm (`cancel-on-win`):** dừng ngay các team còn kẹt trong BLF/cluster ngay khi có team thắng mức `n` (`best_t` giảm `-22.6%` và `+2` bộ trên `val_100` 30s so với PA2 gốc).
 
 ```powershell
-# Chạy 1 file thi (Windows 16 luồng)
+# Chạy 1 file thi (Windows 16 luồng — cấu hình tối ưu nhất)
 .\target\release\nestforge.exe solve <INPUT_JSON> <OUTPUT_JSON> --time 110 --threads 16
 
 # Chạy cả thư mục đề thi (tuần tự từng file, mỗi file ăn trọn 16 luồng)
 .\target\release\nestforge.exe batch <INPUT_DIR> <OUTPUT_DIR> --time 110 --threads 16
 
-# Tắt PA2 early-bailout nếu muốn chạy kịch kim toàn bộ --time
+# Tắt cả PA2 & ratio_bail nếu muốn chạy kịch kim toàn bộ --time
 .\target\release\nestforge.exe solve <INPUT_JSON> <OUTPUT_JSON> --time 110 --threads 16 --no-bailout
 ```
 

@@ -1,0 +1,199 @@
+<mxfile host="Electron" pages="1">
+  <diagram name="PA2-Asymmetric-LogReg" id="nestforge-pa2-early-bailout">
+    <mxGraphModel dx="1450" dy="760" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1880" pageHeight="680" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <!-- ==================== INPUT CUBE 1: DYNAMIC TRAJECTORY (1 x 6) ==================== -->
+        <mxCell id="g_dyn" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="210" x="30" y="40" as="geometry" />
+        </mxCell>
+        <mxCell id="c_dyn" parent="g_dyn" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Dynamic&lt;br&gt;Trajectory" vertex="1">
+          <mxGeometry height="90" width="130" x="40" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_dyn_top" parent="g_dyn" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="2s ring sample" vertex="1">
+          <mxGeometry height="30" width="110" x="45" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_dyn_bl" parent="g_dyn" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="el, rem, r, prog, stall, vel" vertex="1">
+          <mxGeometry height="30" width="150" x="-5" y="116" as="geometry" />
+        </mxCell>
+        <mxCell id="t_dyn_br" parent="g_dyn" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=6" vertex="1">
+          <mxGeometry height="30" width="50" x="150" y="116" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== INPUT CUBE 2: OVERLAP & START (1 x 2) ==================== -->
+        <mxCell id="g_ovl" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="210" x="30" y="210" as="geometry" />
+        </mxCell>
+        <mxCell id="c_ovl" parent="g_ovl" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Overlap&lt;br&gt;&amp;amp; Start" vertex="1">
+          <mxGeometry height="90" width="130" x="40" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_ovl_top" parent="g_ovl" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="CAS-min atomic" vertex="1">
+          <mxGeometry height="30" width="110" x="45" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_ovl_bl" parent="g_ovl" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="init_r-1, ln(loss+1)" vertex="1">
+          <mxGeometry height="30" width="130" x="5" y="116" as="geometry" />
+        </mxCell>
+        <mxCell id="t_ovl_br" parent="g_ovl" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=2" vertex="1">
+          <mxGeometry height="30" width="50" x="150" y="116" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== INPUT CUBE 3: INSTANCE META (1 x 4) ==================== -->
+        <mxCell id="g_meta" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="210" x="30" y="380" as="geometry" />
+        </mxCell>
+        <mxCell id="c_meta" parent="g_meta" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Instance&lt;br&gt;Meta" vertex="1">
+          <mxGeometry height="90" width="130" x="40" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_meta_top" parent="g_meta" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="LevelMeta" vertex="1">
+          <mxGeometry height="30" width="110" x="45" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_meta_bl" parent="g_meta" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="util, sol, tile_r, ln(pcs)" vertex="1">
+          <mxGeometry height="30" width="150" x="-5" y="116" as="geometry" />
+        </mxCell>
+        <mxCell id="t_meta_br" parent="g_meta" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=4" vertex="1">
+          <mxGeometry height="30" width="50" x="150" y="116" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== CAT -> STATE VECTOR (1 x 12) ==================== -->
+        <mxCell id="cat1" parent="1" style="ellipse;whiteSpace=wrap;html=1;shapeInside=1;aspect=fixed;fontStyle=1;" value="CAT" vertex="1">
+          <mxGeometry height="44" width="44" x="280" y="263" as="geometry" />
+        </mxCell>
+        <mxCell id="e_dyn_cat" edge="1" parent="1" source="c_dyn" target="cat1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="302" y="115" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_ovl_cat" edge="1" parent="1" source="c_ovl" target="cat1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_meta_cat" edge="1" parent="1" source="c_meta" target="cat1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="302" y="455" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="g_state" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="170" x="355" y="210" as="geometry" />
+        </mxCell>
+        <mxCell id="c_state" parent="g_state" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="State&lt;br&gt;Vector" vertex="1">
+          <mxGeometry height="90" width="110" x="30" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_state_top" parent="g_state" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="1 × 12" vertex="1">
+          <mxGeometry height="30" width="70" x="45" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_state_br" parent="g_state" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=12" vertex="1">
+          <mxGeometry height="30" width="55" x="110" y="116" as="geometry" />
+        </mxCell>
+        <mxCell id="e_cat_state" edge="1" parent="1" source="cat1" target="c_state" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;entryPerimeter=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== LINEAR (12 -> 1) -> SIGMOID -> P(SOLVE) ==================== -->
+        <mxCell id="sig1" parent="1" style="ellipse;whiteSpace=wrap;html=1;shapeInside=1;aspect=fixed;fontStyle=1;" value="σ" vertex="1">
+          <mxGeometry height="44" width="44" x="675" y="263" as="geometry" />
+        </mxCell>
+        <mxCell id="e_state_sig" edge="1" parent="1" source="c_state" target="sig1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="l_lin_top" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Linear (12→1)" vertex="1">
+          <mxGeometry height="30" width="140" x="515" y="250" as="geometry" />
+        </mxCell>
+        <mxCell id="l_lin_bot" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="w·x + b (13 const f32)" vertex="1">
+          <mxGeometry height="30" width="150" x="510" y="288" as="geometry" />
+        </mxCell>
+
+        <mxCell id="bar_prob" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontStyle=1;" value="P(solve)" vertex="1">
+          <mxGeometry height="90" width="76" x="775" y="240" as="geometry" />
+        </mxCell>
+        <mxCell id="t_prob_top" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="1 × 1" vertex="1">
+          <mxGeometry height="30" width="76" x="775" y="210" as="geometry" />
+        </mxCell>
+        <mxCell id="t_prob_bot" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="∈ (0, 1)" vertex="1">
+          <mxGeometry height="30" width="76" x="775" y="330" as="geometry" />
+        </mxCell>
+        <mxCell id="e_sig_prob" edge="1" parent="1" source="sig1" target="bar_prob" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== TOP BRANCH: P(solve) < tau AND GUARDRAIL ==================== -->
+        <mxCell id="box_thresh" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontStyle=1;" value="P(solve) &lt; τ&lt;br&gt;(τ = 0.5474)" vertex="1">
+          <mxGeometry height="70" width="160" x="930" y="135" as="geometry" />
+        </mxCell>
+        <mxCell id="box_guard" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontStyle=1;" value="Guardrail&lt;br&gt;el ≥ 14s, stall ≥ 8s&lt;br&gt;ratio &gt; 1.012" vertex="1">
+          <mxGeometry height="76" width="160" x="930" y="245" as="geometry" />
+        </mxCell>
+        <mxCell id="e_prob_thresh" edge="1" parent="1" source="bar_prob" target="box_thresh" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="890" y="285" />
+              <mxPoint x="890" y="170" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="and_gate" parent="1" style="ellipse;whiteSpace=wrap;html=1;shapeInside=1;aspect=fixed;fontStyle=1;" value="AND" vertex="1">
+          <mxGeometry height="44" width="44" x="1155" y="205" as="geometry" />
+        </mxCell>
+        <mxCell id="e_thresh_and" edge="1" parent="1" source="box_thresh" target="and_gate" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1177" y="170" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_guard_and" edge="1" parent="1" source="box_guard" target="and_gate" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1177" y="283" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <!-- ==================== BOTTOM BRANCH: FALLBACK BACKSTOP ==================== -->
+        <mxCell id="box_fallback" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontStyle=1;" value="Fallback Backstop (v3 3-tier)&lt;br&gt;r&gt;1.09@18s | r&gt;1.045@32s | r&gt;1.018@55s" vertex="1">
+          <mxGeometry height="72" width="290" x="930" y="385" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== OR GATE -> EARLY BAILOUT DECISION ==================== -->
+        <mxCell id="or_gate" parent="1" style="ellipse;whiteSpace=wrap;html=1;shapeInside=1;aspect=fixed;fontStyle=1;" value="OR" vertex="1">
+          <mxGeometry height="44" width="44" x="1285" y="300" as="geometry" />
+        </mxCell>
+        <mxCell id="e_and_or" edge="1" parent="1" source="and_gate" target="or_gate" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1307" y="227" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_fb_or" edge="1" parent="1" source="box_fallback" target="or_gate" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1307" y="421" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <mxCell id="box_decision" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fontStyle=1;" value="Early Bailout&lt;br&gt;true → bail_flag = true&lt;br&gt;false → Continue GLS" vertex="1">
+          <mxGeometry height="90" width="190" x="1395" y="277" as="geometry" />
+        </mxCell>
+        <mxCell id="e_or_dec" edge="1" parent="1" source="or_gate" target="box_decision" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== FOOTER LEGEND ==================== -->
+        <mxCell id="footer1" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;rounded=0;" value="&lt;b&gt;Chú thích:&lt;/b&gt;  12D vector gộp sẵn chuẩn hóa (mean/std)  |  Train: Asymmetric BCE (pos_weight = 20×, L2 = 1.0, L-BFGS) trên 32 file sạch (46 episodes / 1,513 mẫu 2s)  |  5-fold GroupKFold OOF: τ = 0.70 × 0.7820 = 0.5474" vertex="1">
+          <mxGeometry height="26" width="1750" x="40" y="575" as="geometry" />
+        </mxCell>
+        <mxCell id="footer2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;rounded=0;" value="&lt;b&gt;NestForge PA2 (Asymmetric-Loss Logistic Early-Bailout):&lt;/b&gt;  Total Params = 13 (52 B const f32, no .bin)  |  Pure Rust CPU Inference ~30 ns  |  val_30 (110s): 460/460 (0 lost), tot_t -35.4%  |  val_100 (30s): 100/100 PASS (0 WA)" vertex="1">
+          <mxGeometry height="26" width="1750" x="40" y="605" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

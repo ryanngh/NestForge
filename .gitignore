@@ -21,6 +21,10 @@ ai_train/__pycache__/
 ai_train/data/
 ai_train/checkpoints/
 
+# Local backup / archive
+olddata/
+src.zip
+
 # IDE & Editor
 .idea/
 .vscode/

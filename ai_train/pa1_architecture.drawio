@@ -1,0 +1,325 @@
+<mxfile host="Electron" pages="1">
+  <diagram name="PA1-DeepSets-MLP" id="nestforge-pa1-model1-style">
+    <mxGraphModel dx="1450" dy="760" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="2120" pageHeight="720" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <!-- ==================== INPUT CUBE (M x 64) ==================== -->
+        <mxCell id="g_in" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="170" x="30" y="340" as="geometry" />
+        </mxCell>
+        <mxCell id="c_in" parent="g_in" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Input&lt;br&gt;Features" vertex="1">
+          <mxGeometry height="90" width="110" x="30" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_in_top" parent="g_in" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="M pieces" vertex="1">
+          <mxGeometry height="30" width="80" x="38" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_in_bl" parent="g_in" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="16+36+12" vertex="1">
+          <mxGeometry height="30" width="76" x="-6" y="116" as="geometry" />
+        </mxCell>
+        <mxCell id="t_in_br" parent="g_in" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=64" vertex="1">
+          <mxGeometry height="30" width="60" x="110" y="116" as="geometry" />
+        </mxCell>
+
+        <!-- Arrow: Input -> Piece Embedding -->
+        <mxCell id="e_in_enc" edge="1" parent="1" source="c_in" target="c_enc" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;entryPerimeter=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="l_in_enc_top" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Linear (64→128)" vertex="1">
+          <mxGeometry height="30" width="120" x="180" y="385" as="geometry" />
+        </mxCell>
+        <mxCell id="l_in_enc_bot" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="LN + SiLU (8,576)" vertex="1">
+          <mxGeometry height="30" width="120" x="180" y="415" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== PIECE EMBEDDING CUBE (M x 128) ==================== -->
+        <mxCell id="g_enc" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="170" x="285" y="340" as="geometry" />
+        </mxCell>
+        <mxCell id="c_enc" parent="g_enc" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Piece&lt;br&gt;Encoder" vertex="1">
+          <mxGeometry height="90" width="110" x="30" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_enc_top" parent="g_enc" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="M pieces" vertex="1">
+          <mxGeometry height="30" width="80" x="38" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_enc_bl" parent="g_enc" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="h_i" vertex="1">
+          <mxGeometry height="30" width="50" x="0" y="116" as="geometry" />
+        </mxCell>
+        <mxCell id="t_enc_br" parent="g_enc" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=128" vertex="1">
+          <mxGeometry height="30" width="60" x="110" y="116" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== TOP BRANCH: DEEPSETS POOLING ==================== -->
+        <!-- Arrow: enc -> MeanPool -->
+        <mxCell id="e_enc_mean" edge="1" parent="1" source="c_enc" target="c_mean" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;entryPerimeter=0;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="370" y="95" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="l_mean_op" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Weighted MeanPool" vertex="1">
+          <mxGeometry height="30" width="130" x="382" y="65" as="geometry" />
+        </mxCell>
+        <mxCell id="l_mean_op2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="pool M → 1" vertex="1">
+          <mxGeometry height="30" width="100" x="397" y="95" as="geometry" />
+        </mxCell>
+
+        <!-- Arrow: enc -> MaxPool -->
+        <mxCell id="e_enc_max" edge="1" parent="1" source="c_enc" target="c_max" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=0;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;entryPerimeter=0;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="370" y="255" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="l_max_op" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="MaxPool" vertex="1">
+          <mxGeometry height="30" width="100" x="397" y="225" as="geometry" />
+        </mxCell>
+        <mxCell id="l_max_op2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="pool M → 1" vertex="1">
+          <mxGeometry height="30" width="100" x="397" y="255" as="geometry" />
+        </mxCell>
+
+        <!-- MeanPool Cube (1 x 128) -->
+        <mxCell id="g_mean" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="170" x="495" y="20" as="geometry" />
+        </mxCell>
+        <mxCell id="c_mean" parent="g_mean" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Mean&lt;br&gt;Context" vertex="1">
+          <mxGeometry height="90" width="110" x="30" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_mean_top" parent="g_mean" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="1 set" vertex="1">
+          <mxGeometry height="30" width="60" x="48" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_mean_br" parent="g_mean" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=128" vertex="1">
+          <mxGeometry height="30" width="60" x="110" y="116" as="geometry" />
+        </mxCell>
+
+        <!-- MaxPool Cube (1 x 128) -->
+        <mxCell id="g_max" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="170" x="495" y="180" as="geometry" />
+        </mxCell>
+        <mxCell id="c_max" parent="g_max" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Max&lt;br&gt;Context" vertex="1">
+          <mxGeometry height="90" width="110" x="30" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_max_top" parent="g_max" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="1 set" vertex="1">
+          <mxGeometry height="30" width="60" x="48" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_max_br" parent="g_max" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=128" vertex="1">
+          <mxGeometry height="30" width="60" x="110" y="116" as="geometry" />
+        </mxCell>
+
+        <!-- CAT 1 Circle -->
+        <mxCell id="cat1" parent="1" style="ellipse;whiteSpace=wrap;html=1;shapeInside=1;aspect=fixed;fontStyle=1;" value="CAT" vertex="1">
+          <mxGeometry height="40" width="40" x="685" y="155" as="geometry" />
+        </mxCell>
+        <mxCell id="e_mean_cat1" edge="1" parent="1" source="c_mean" target="cat1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_max_cat1" edge="1" parent="1" source="c_max" target="cat1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- Set Vector Cube (1 x 256) -->
+        <mxCell id="g_p256" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="170" x="740" y="100" as="geometry" />
+        </mxCell>
+        <mxCell id="c_p256" parent="g_p256" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Pooled&lt;br&gt;Set Vec" vertex="1">
+          <mxGeometry height="90" width="110" x="30" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_p256_top" parent="g_p256" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="1 set" vertex="1">
+          <mxGeometry height="30" width="60" x="48" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_p256_br" parent="g_p256" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=256" vertex="1">
+          <mxGeometry height="30" width="60" x="110" y="116" as="geometry" />
+        </mxCell>
+        <mxCell id="e_cat1_p256" edge="1" parent="1" source="cat1" target="c_p256" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;entryPerimeter=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- Arrow: Set Vec -> Set Context -->
+        <mxCell id="e_p256_ctx" edge="1" parent="1" source="c_p256" target="c_ctx64" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;entryPerimeter=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="l_ctx_top" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Linear (256→64)" vertex="1">
+          <mxGeometry height="30" width="120" x="895" y="145" as="geometry" />
+        </mxCell>
+        <mxCell id="l_ctx_bot" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="LN + SiLU (16,576)" vertex="1">
+          <mxGeometry height="30" width="125" x="892" y="175" as="geometry" />
+        </mxCell>
+
+        <!-- Set Context Cube (1 x 64) -->
+        <mxCell id="g_ctx64" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="170" x="1000" y="100" as="geometry" />
+        </mxCell>
+        <mxCell id="c_ctx64" parent="g_ctx64" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Set&lt;br&gt;Context" vertex="1">
+          <mxGeometry height="90" width="110" x="30" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_ctx_top" parent="g_ctx64" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="1 set" vertex="1">
+          <mxGeometry height="30" width="60" x="48" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_ctx_bl" parent="g_ctx64" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="c_ctx" vertex="1">
+          <mxGeometry height="30" width="50" x="0" y="116" as="geometry" />
+        </mxCell>
+        <mxCell id="t_ctx_br" parent="g_ctx64" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=64" vertex="1">
+          <mxGeometry height="30" width="60" x="110" y="116" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== CAT 2: FUSE PIECE + CONTEXT ==================== -->
+        <mxCell id="cat2" parent="1" style="ellipse;whiteSpace=wrap;html=1;shapeInside=1;aspect=fixed;fontStyle=1;" value="CAT" vertex="1">
+          <mxGeometry height="40" width="40" x="1065" y="395" as="geometry" />
+        </mxCell>
+
+        <!-- Skip: enc -> cat2 -->
+        <mxCell id="e_enc_cat2" edge="1" parent="1" source="c_enc" target="cat2" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="l_skip" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Skip Connection (M × 128)" vertex="1">
+          <mxGeometry height="30" width="190" x="645" y="385" as="geometry" />
+        </mxCell>
+
+        <!-- Broadcast: ctx64 -> cat2 -->
+        <mxCell id="e_ctx_cat2" edge="1" parent="1" source="c_ctx64" target="cat2" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="l_bcast" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;rounded=0;" value="Broadcast (1 → M)&lt;br&gt;M × 64" vertex="1">
+          <mxGeometry height="36" width="120" x="1093" y="292" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== FUSION MLP BLOCKS ==================== -->
+        <!-- Fused Cube (M x 192) -->
+        <mxCell id="g_z192" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="170" x="1120" y="340" as="geometry" />
+        </mxCell>
+        <mxCell id="c_z192" parent="g_z192" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Fused&lt;br&gt;Input" vertex="1">
+          <mxGeometry height="90" width="110" x="30" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_z192_top" parent="g_z192" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="M pieces" vertex="1">
+          <mxGeometry height="30" width="80" x="38" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_z192_bl" parent="g_z192" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="128+64" vertex="1">
+          <mxGeometry height="30" width="60" x="0" y="116" as="geometry" />
+        </mxCell>
+        <mxCell id="t_z192_br" parent="g_z192" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=192" vertex="1">
+          <mxGeometry height="30" width="60" x="110" y="116" as="geometry" />
+        </mxCell>
+        <mxCell id="e_cat2_z192" edge="1" parent="1" source="cat2" target="c_z192" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;entryPerimeter=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- Arrow: z192 -> f256 -->
+        <mxCell id="e_z192_f256" edge="1" parent="1" source="c_z192" target="c_f256" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;entryPerimeter=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="l_f1_top" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Linear (192→256)" vertex="1">
+          <mxGeometry height="30" width="125" x="1272" y="385" as="geometry" />
+        </mxCell>
+        <mxCell id="l_f1_bot" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="LN + SiLU (49,920)" vertex="1">
+          <mxGeometry height="30" width="125" x="1272" y="415" as="geometry" />
+        </mxCell>
+
+        <!-- Hidden 1 Cube (M x 256) -->
+        <mxCell id="g_f256" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="170" x="1380" y="340" as="geometry" />
+        </mxCell>
+        <mxCell id="c_f256" parent="g_f256" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Fusion&lt;br&gt;Layer 1" vertex="1">
+          <mxGeometry height="90" width="110" x="30" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_f256_top" parent="g_f256" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="M pieces" vertex="1">
+          <mxGeometry height="30" width="80" x="38" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_f256_br" parent="g_f256" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=256" vertex="1">
+          <mxGeometry height="30" width="60" x="110" y="116" as="geometry" />
+        </mxCell>
+
+        <!-- Arrow: f256 -> f128 -->
+        <mxCell id="e_f256_f128" edge="1" parent="1" source="c_f256" target="c_f128" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;entryPerimeter=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="l_f2_top" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Linear (256→128)" vertex="1">
+          <mxGeometry height="30" width="125" x="1532" y="385" as="geometry" />
+        </mxCell>
+        <mxCell id="l_f2_bot" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="LN + SiLU (33,152)" vertex="1">
+          <mxGeometry height="30" width="125" x="1532" y="415" as="geometry" />
+        </mxCell>
+
+        <!-- Shared u_i Cube (M x 128) -->
+        <mxCell id="g_f128" connectable="0" parent="1" style="group" value="" vertex="1">
+          <mxGeometry height="150" width="170" x="1640" y="340" as="geometry" />
+        </mxCell>
+        <mxCell id="c_f128" parent="g_f128" style="shape=cube;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;darkOpacity=0.05;darkOpacity2=0.1;size=16;fontStyle=1;" value="Fusion&lt;br&gt;Layer 2" vertex="1">
+          <mxGeometry height="90" width="110" x="30" y="30" as="geometry" />
+        </mxCell>
+        <mxCell id="t_f128_top" parent="g_f128" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="M pieces" vertex="1">
+          <mxGeometry height="30" width="80" x="38" y="0" as="geometry" />
+        </mxCell>
+        <mxCell id="t_f128_br" parent="g_f128" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="D=128" vertex="1">
+          <mxGeometry height="30" width="60" x="110" y="116" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== MULTI-HEAD OUTPUT BARS ==================== -->
+        <!-- Arrow: f128 -> Head 1 (Angle) -->
+        <mxCell id="e_h1" edge="1" parent="1" source="c_f128" target="bar_ang" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1815" y="415" />
+              <mxPoint x="1815" y="315" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="l_h1_top" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Linear (128→36)" vertex="1">
+          <mxGeometry height="30" width="115" x="1835" y="285" as="geometry" />
+        </mxCell>
+        <mxCell id="l_h1_bot" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Mask + Softmax (4,644)" vertex="1">
+          <mxGeometry height="30" width="135" x="1825" y="315" as="geometry" />
+        </mxCell>
+
+        <!-- Head 1 Output Bar (M x 36) -->
+        <mxCell id="bar_ang" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontStyle=1;" value="36&lt;br&gt;Angles" vertex="1">
+          <mxGeometry height="110" width="62" x="1970" y="260" as="geometry" />
+        </mxCell>
+        <mxCell id="t_ang_top" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="M × 36" vertex="1">
+          <mxGeometry height="30" width="80" x="1961" y="230" as="geometry" />
+        </mxCell>
+        <mxCell id="t_ang_bot" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Output 1" vertex="1">
+          <mxGeometry height="30" width="80" x="1961" y="370" as="geometry" />
+        </mxCell>
+
+        <!-- Arrow: f128 -> Head 2 (Order) -->
+        <mxCell id="e_h2" edge="1" parent="1" source="c_f128" target="bar_ord" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;exitPerimeter=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1815" y="415" />
+              <mxPoint x="1815" y="520" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="l_h2_top" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Linear (128→1)" vertex="1">
+          <mxGeometry height="30" width="115" x="1835" y="490" as="geometry" />
+        </mxCell>
+        <mxCell id="l_h2_bot" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Order Score (129)" vertex="1">
+          <mxGeometry height="30" width="120" x="1832" y="520" as="geometry" />
+        </mxCell>
+
+        <!-- Head 2 Output Bar (M x 1) -->
+        <mxCell id="bar_ord" parent="1" style="rounded=0;whiteSpace=wrap;html=1;fontStyle=1;" value="BLF&lt;br&gt;Order" vertex="1">
+          <mxGeometry height="110" width="54" x="1974" y="465" as="geometry" />
+        </mxCell>
+        <mxCell id="t_ord_top" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="M × 1" vertex="1">
+          <mxGeometry height="30" width="80" x="1961" y="435" as="geometry" />
+        </mxCell>
+        <mxCell id="t_ord_bot" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;rounded=0;" value="Output 2" vertex="1">
+          <mxGeometry height="30" width="80" x="1961" y="575" as="geometry" />
+        </mxCell>
+
+        <!-- Legend & Summary Footer -->
+        <mxCell id="footer1" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;rounded=0;" value="&lt;b&gt;Chú thích:&lt;/b&gt;  M = số loại mảnh trong 1 bộ (6–30)  |  D = số chiều đặc trưng mỗi mảnh (tương đương channel C trong CNN)  |  LN = LayerNorm  |  SiLU = x·sigmoid(x)" vertex="1">
+          <mxGeometry height="26" width="1500" x="60" y="625" as="geometry" />
+        </mxCell>
+        <mxCell id="footer2" parent="1" style="text;html=1;whiteSpace=wrap;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;rounded=0;" value="&lt;b&gt;NestForge PA1 (DeepSets + Multi-Head MLP):&lt;/b&gt;  Total Params = 112,997 (~452 KB f32)  |  Pure Rust CPU Inference &amp;lt; 0.3 ms / file  |  jagua-rs CDE + CheckerF64 (0 WA)" vertex="1">
+          <mxGeometry height="26" width="1500" x="60" y="655" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
