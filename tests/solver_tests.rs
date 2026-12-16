@@ -26,7 +26,8 @@ use nestforge::solver::constructive::{
     export_and_verify_case_a, ruin_recreate_near_target, BlfObjective,
 };
 use nestforge::solver::gls::{
-    CollisionTracker, GlobalLevelProgress, GlsWeights, shrink_strip_at_split,
+    CollisionTracker, GlobalLevelProgress, GlsWeights, PoleSoA, kick_hot_colliders_into_cavity,
+    pair_overlap_penalty_bounded, pair_overlap_penalty_bounded_scalar, shrink_strip_at_split,
 };
 use nestforge::solver::multilevel::{
     ClusterFilter, cluster_member_world_dt, coarsen_clusters, construct_cluster_blf,
@@ -853,5 +854,126 @@ fn test_v4_ruin_recreate_near_target_valid() {
             let ver = export_and_verify_case_a(&pre, &new_sol, n_sets).unwrap();
             assert!(ver.is_some(), "LNS solution at <= l_target must pass CheckerF64");
         }
+    }
+}
+
+#[test]
+fn test_v5_simd_pole_overlap_matches_scalar() {
+    let mut rng = FastRng::seed_from_u64(0x5635_51AD);
+    for case in 0..500 {
+        let na = 1 + rng.range_usize(15);
+        let nb = 1 + rng.range_usize(15);
+        let mut ax = Vec::with_capacity(na);
+        let mut ay = Vec::with_capacity(na);
+        let mut ar = Vec::with_capacity(na);
+        for _ in 0..na {
+            ax.push(rng.range_f32(-250.0, 250.0));
+            ay.push(rng.range_f32(-250.0, 250.0));
+            ar.push(rng.range_f32(5.0, 80.0));
+        }
+        let mut bx = Vec::with_capacity(nb);
+        let mut by = Vec::with_capacity(nb);
+        let mut br = Vec::with_capacity(nb);
+        for _ in 0..nb {
+            bx.push(rng.range_f32(-250.0, 250.0));
+            by.push(rng.range_f32(-250.0, 250.0));
+            br.push(rng.range_f32(5.0, 80.0));
+        }
+        let a = PoleSoA::from_raw(ax, ay, ar, rng.range_f32(40.0, 300.0), rng.range_f32(60.0, 500.0));
+        let b = PoleSoA::from_raw(bx, by, br, rng.range_f32(40.0, 300.0), rng.range_f32(60.0, 500.0));
+
+        let full_simd = pair_overlap_penalty_bounded(&a, &b, f32::INFINITY).unwrap();
+        let full_scal = pair_overlap_penalty_bounded_scalar(&a, &b, f32::INFINITY).unwrap();
+        let rel = (full_simd - full_scal).abs() / full_scal.abs().max(1.0);
+        assert!(
+            rel <= 1e-4,
+            "case {case}: SIMD={full_simd} vs scalar={full_scal} (rel={rel})"
+        );
+
+        let cut_lo = full_scal * 0.55;
+        assert_eq!(
+            pair_overlap_penalty_bounded(&a, &b, cut_lo).is_some(),
+            pair_overlap_penalty_bounded_scalar(&a, &b, cut_lo).is_some(),
+            "case {case}: cutoff_lo mismatch"
+        );
+        let cut_hi = full_scal * 1.35 + 1.0;
+        let hi_simd = pair_overlap_penalty_bounded(&a, &b, cut_hi).unwrap();
+        let hi_scal = pair_overlap_penalty_bounded_scalar(&a, &b, cut_hi).unwrap();
+        assert!(
+            (hi_simd - hi_scal).abs() / hi_scal.abs().max(1.0) <= 1e-4,
+            "case {case}: hi_simd={hi_simd} vs hi_scal={hi_scal}"
+        );
+    }
+}
+
+#[test]
+fn test_v5_fake_loss_stall_ignored_on_micro_shrink() {
+    let progress = GlobalLevelProgress::new(6001.0, 6080.0, 90_000, true);
+    std::thread::sleep(Duration::from_millis(12));
+    // Micro-shrink attempt at 6079.8 (-0.2 mm while rem_gap = 79 mm) must be ignored.
+    progress.report_infeas_loss(6079.8, 12.0);
+    assert_eq!(
+        progress.last_loss_imprv_ms(),
+        0,
+        "micro-shrink loss near best_w must not fake-reset last_loss_imprv_ms"
+    );
+
+    // Meaningful step attempt at 6070.0 (-10 mm >= 3.5 mm cap) must update last_loss_imprv_ms.
+    progress.report_infeas_loss(6070.0, 40.0);
+    assert!(
+        progress.last_loss_imprv_ms() > 0,
+        "real compression attempt must advance last_loss_imprv_ms"
+    );
+}
+
+#[test]
+fn test_v5_kick_hot_colliders_preserves_valid_poses() {
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000000.json")).unwrap();
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let cde_cfg = default_cde_config();
+    let base_items = pre
+        .build_jagua_items_case_a(cde_cfg, Some(0.001), Some((0.01, 0.01)))
+        .unwrap();
+    let inst = pre
+        .build_jagua_instance_from_items(&base_items, 4, pre.l_target_case_a() * 1.3, cde_cfg)
+        .unwrap();
+    let cache = PieceOrientCache::build(&pre, &inst, RotationPolicy::Step90);
+    let (sol, cur_w) = construct_blf_layout(
+        &pre,
+        &inst,
+        &cache,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let mut prob = SPProblem::new(inst).unwrap();
+    prob.restore(&sol);
+    let shrunk_w = cur_w * 0.96;
+    shrink_strip_at_split(&mut prob, shrunk_w, cur_w * 0.5).unwrap();
+    let mut tracker = CollisionTracker::from_problem(&prob, pre.pieces.len());
+    let n_before = prob.n_placed_items();
+    let weights = GlsWeights::new(tracker.n);
+    let mut rng = FastRng::seed_from_u64(0x5635_4B49);
+    kick_hot_colliders_into_cavity(
+        &mut prob,
+        &mut tracker,
+        &weights,
+        &cache,
+        RotationPolicy::Step90,
+        shrunk_w,
+        pre.w_jagua_case_a(),
+        2,
+        &mut rng,
+    );
+    assert_eq!(prob.n_placed_items(), n_before);
+    assert!(tracker.total_loss.is_finite());
+    for pi in prob.layout().placed_items().values() {
+        let dt = pi.d_transf();
+        assert!(dt.rotation().is_finite());
+        assert!(dt.translation().0.is_finite() && dt.translation().1.is_finite());
     }
 }

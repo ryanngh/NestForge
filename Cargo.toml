@@ -16,6 +16,7 @@ clap = { version = "4", features = ["derive"] }
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+strip = "symbols"
 
 [profile.test]
 opt-level = 2

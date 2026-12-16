@@ -684,6 +684,9 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
         let mut cached_next_sol: Option<SPSolution> = init.cached_next_sol.take();
         let mut fail_ub: usize = pre.n_ub_eff + 1;
         let mut last_solved_w: f32 = solution_max_x(pre, &best_solution);
+        let shared_ws_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads.max(1))
+            .build()?;
 
         while best_n + 1 < fail_ub && Instant::now() < search_deadline {
             let mut n_try = best_n + 1;
@@ -832,11 +835,7 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
             let ws_solved = Arc::new(AtomicBool::new(false));
             let ws_promo: Mutex<Option<(SolutionOutput, CheckReport)>> = Mutex::new(None);
 
-            let ws_pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(num_threads.clamp(1, ws_tasks.len().max(1)))
-                .build()?;
-
-            let ws_outputs: Vec<(InitSource, Option<(SPSolution, f32)>)> = ws_pool.install(|| {
+            let ws_outputs: Vec<(InitSource, Option<(SPSolution, f32)>)> = shared_ws_pool.install(|| {
                 ws_tasks
                     .par_iter()
                     .map(|&task| {
@@ -1013,7 +1012,7 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                 && *pw > l_target
                 && *pw <= l_target * 1.13
                 && Instant::now() < level_deadline
-                && let Ok(Some((rp_sol, rp_w))) = ws_pool.install(|| {
+                && let Ok(Some((rp_sol, rp_w))) = shared_ws_pool.install(|| {
                     repack_tail_blf(
                         pre,
                         &init.base_items,
@@ -1046,7 +1045,7 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                 && *mw > l_target
                 && *mw <= l_target * 1.13
                 && Instant::now() < level_deadline
-                && let Ok(Some((rp_sol, rp_w))) = ws_pool.install(|| {
+                && let Ok(Some((rp_sol, rp_w))) = shared_ws_pool.install(|| {
                     repack_tail_blf(
                         pre,
                         &init.base_items,
