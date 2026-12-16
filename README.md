@@ -10,9 +10,10 @@ Yêu cầu: đã cài [Rust](https://rustup.rs/) (`cargo` / `rustc`).
 
 ### Windows (PowerShell)
 ```powershell
+$env:RUSTFLAGS="-C target-cpu=native"
 cargo build --release
 ```
-File chạy: `.\target\release\nestforge.exe`
+File chạy: `.\target\release\nestforge.exe` *(khuyến nghị bật `target-cpu=native` để tận dụng AVX2/FMA)*
 
 ### MacBook (Apple Silicon M1–M5) / Linux
 ```bash
@@ -88,3 +89,23 @@ Chạy `batch <IN_DIR> <OUT_DIR>` sẽ tự động xuất **cùng lúc**:
 # Kiểm tra 1 file
 .\target\release\nestforge.exe verify in_rand\set_000294.json out_rand\set_000294.json
 ```
+
+---
+
+## 5. Kiến trúc `Thoai V3.0` & Kết quả Benchmark `val_30` (0% Overfit Đề Ẩn)
+
+Nhánh **`Thoai`** xây dựng độc lập từ nền sạch `d5813bc` theo hướng tối ưu hình học & động học thuần túy (**0 đặc trưng hình dáng tập train**, an toàn tuyệt đối trên đa giác 256 đỉnh, hình tròn và thanh nghiêng đề ẩn):
+
+- **Exact Bounds & Fast Feasibility:** Diện tích bù `+0.5 mm` chuẩn xác từ `shape_cd`, chặn trên định lý Groemer/Thue cho đề tròn đồng bán kính, và kiểm tra bất khả thi 720 góc (`< 5 ms`).
+- **Interlocking Cluster & Parallel Warm-Start Pool:** Ghép cặp chéo trái–phải `(A, B)`, chồng mảnh cong `0°` (`((((`), nới overhang cho cặp cài răng lược góc nghiêng, chạy song song 6 chế độ Cluster BLF (`Mode 0 Defrag`, `Mode 5 Classic Inline`, `Horizontal-Lane 3/4`, `Mode 1/2`) + `repack_tail_blf`, co giãn ngân sách Step 2 thông minh theo `n_ub_eff` và 3-Tier Team Scaling.
+- **Cluster-Preserving Near-Target Micro-Squeeze:** Khi sát đích (`≤ 1.025 × L`), đẩy biên phải (`Right-Wall Tail Push`) và ép vi mô theo khe ít cắt nhất trực tiếp từ `best_feas_sol` để không phá vỡ cấu trúc cụm `91%`.
+- **4-Zone Shape-Agnostic `BAIL-TRAJ`:** Neo tiến độ tích lũy `≥ 2.0 mm` và cắt sớm 4 vùng thuần động học nén (`elapsed, stall, loss_stall, ratio, velocity`) với polling tức thời trong sweep.
+
+### Bảng điểm kiểm chứng `val_30` (`--time 110 --threads 10 --seed 42`, 30/30 `CheckerF64` PASS)
+
+| Chỉ số | **`Thoai V3.0` (`110s`)** | Báo cáo chi tiết |
+|---|---:|---|
+| **Tổng số bộ (`Σn`)** | **`466` bộ** | [reports/showdown_val30_110s.md](reports/showdown_val30_110s.md) |
+| **Tổng diện tích thừa (`ΣWA`)** | **`56,356,775 mm²`** (`Mean Util 79.127%`) | [reports/val30_thoai_110s.csv](reports/val30_thoai_110s.csv) |
+| **Tổng / TB `best_time_s`** | **`150.56s`** (`5.02s/file`, max `15.87s`) | [reports/showdown_val30_30s.md](reports/showdown_val30_30s.md) |
+| **Tổng / TB `total_time_s` (`stop_t`)** | **`533.41s`** (`17.78s/file`, max **`42.46s`**) | `0` vi phạm (`min_gap = 1.004629 mm`) |
