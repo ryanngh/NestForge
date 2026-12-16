@@ -92,7 +92,7 @@ Chạy `batch <IN_DIR> <OUT_DIR>` sẽ tự động xuất **cùng lúc**:
 
 ---
 
-## 5. Kiến trúc `Thoai V3.0` & Kết quả Benchmark `val_30` (0% Overfit Đề Ẩn)
+## 5. Kiến trúc `Thoai V3.0` & Kết quả Benchmark `val_30` / `val_100` (0% Overfit Đề Ẩn)
 
 Nhánh **`Thoai`** xây dựng độc lập từ nền sạch `d5813bc` theo hướng tối ưu hình học & động học thuần túy (**0 đặc trưng hình dáng tập train**, an toàn tuyệt đối trên đa giác 256 đỉnh, hình tròn và thanh nghiêng đề ẩn):
 
@@ -101,11 +101,18 @@ Nhánh **`Thoai`** xây dựng độc lập từ nền sạch `d5813bc` theo hư
 - **Cluster-Preserving Near-Target Micro-Squeeze:** Khi sát đích (`≤ 1.025 × L`), đẩy biên phải (`Right-Wall Tail Push`) và ép vi mô theo khe ít cắt nhất trực tiếp từ `best_feas_sol` để không phá vỡ cấu trúc cụm `91%`.
 - **4-Zone Shape-Agnostic `BAIL-TRAJ`:** Neo tiến độ tích lũy `≥ 2.0 mm` và cắt sớm 4 vùng thuần động học nén (`elapsed, stall, loss_stall, ratio, velocity`) với polling tức thời trong sweep.
 
-### Bảng điểm kiểm chứng `val_30` (`--time 110 --threads 10 --seed 42`, 30/30 `CheckerF64` PASS)
+### Bảng điểm kiểm chứng (`--time 110 --threads 10 --seed 42`, 100% `CheckerF64` PASS)
 
-| Chỉ số | **`Thoai V3.0` (`110s`)** | Báo cáo chi tiết |
-|---|---:|---|
-| **Tổng số bộ (`Σn`)** | **`466` bộ** | [reports/showdown_val30_110s.md](reports/showdown_val30_110s.md) |
-| **Tổng diện tích thừa (`ΣWA`)** | **`56,356,775 mm²`** (`Mean Util 79.127%`) | [reports/val30_thoai_110s.csv](reports/val30_thoai_110s.csv) |
-| **Tổng / TB `best_time_s`** | **`150.56s`** (`5.02s/file`, max `15.87s`) | [reports/showdown_val30_30s.md](reports/showdown_val30_30s.md) |
-| **Tổng / TB `total_time_s` (`stop_t`)** | **`533.41s`** (`17.78s/file`, max **`42.46s`**) | `0` vi phạm (`min_gap = 1.004629 mm`) |
+| Chỉ số | **`val_30` (30 file khóa cứng)** | **`val_100` (100 file khóa cứng)** | **Gộp `val_130` (129 file unique)** |
+|---|---:|---:|---:|
+| **Tổng số bộ (`Σn`)** | **`466` bộ** (`+5` vs `249bcff`) | **`1,872` bộ** (`+85` vs `bench_val_100`) | **`2,332` bộ** |
+| **Hiệu suất TB (`Mean Util`)** | **`79.127%`** | **`81.642%`** (`n_20s = 1,867`, `99.73%`) | **`81.081%`** |
+| **Tổng Waste Area (`ΣWA`)** | **`56,356,775 mm²`** | **`165,223,342 mm²`** | **`219,649,037 mm²`** |
+| **Tổng / TB `best_time_s`** | **`150.56s`** (`5.02s/file`) | **`768.9s`** (`7.69s/file`) | **`917.31s`** (`7.11s/file`) |
+| **Tổng / TB / Max `stop_t`** | **`533.41s`** (`17.78s`, max `42.46s`) | **`2,191.1s`** (`21.91s`, max `86.45s`*) | **`2,714.68s`** (`21.04s`) |
+| **Hậu kiểm `CheckerF64`** | **`30/30 PASS`** (`min_gap 1.0046 mm`) | **`100/100 PASS`** (`min_gap 1.0043 mm`) | **`129/129 PASS`** (`0` vi phạm) |
+
+*\*File lâu nhất `val_100` là `set_000380.json` (`86.45s`) giải bật lên `n = 12` (`81.08%`) ở `best_t = 80.50s` và dừng sau 5.95s.*
+
+- **Báo cáo `val_30`:** [reports/val30_thoai_110s.csv](reports/val30_thoai_110s.csv) · [reports/showdown_val30_110s.md](reports/showdown_val30_110s.md) · [reports/showdown_val30_30s.md](reports/showdown_val30_30s.md)
+- **Báo cáo `val_100`:** [reports/val100_thoai_110s.csv](reports/val100_thoai_110s.csv) · [reports/val100_thoai_110s.md](reports/val100_thoai_110s.md) · [reports/val100_deep_analysis.md](reports/val100_deep_analysis.md)
