@@ -1464,7 +1464,7 @@ pub fn build_periodic_tiles(
     }
 
     // Backfill direct promotion check on top tiles for n_try = cur_best_n + 1..=n_ub_eff.
-    let promo_deadline = deadline + Duration::from_secs(5);
+    let promo_deadline = deadline + Duration::from_secs(if pre.n_ub_eff <= 14 { 2 } else { 4 });
     for tile in tiles.iter().take(4) {
         if Instant::now() >= promo_deadline {
             break;

@@ -49,6 +49,7 @@ pub struct GlobalLevelProgress {
     level_budget_ms: u64,
     enable_bailout: bool,
     best_w_bits: AtomicU32,
+    imprv_anchor_w_bits: AtomicU32,
     last_imprv_ms: AtomicU64,
     min_loss_bits: AtomicU32,
     last_loss_imprv_ms: AtomicU64,
@@ -71,6 +72,7 @@ impl GlobalLevelProgress {
             level_budget_ms,
             enable_bailout,
             best_w_bits: AtomicU32::new(safe_w.to_bits()),
+            imprv_anchor_w_bits: AtomicU32::new(safe_w.to_bits()),
             last_imprv_ms: AtomicU64::new(0),
             min_loss_bits: AtomicU32::new(f32::INFINITY.to_bits()),
             last_loss_imprv_ms: AtomicU64::new(0),
@@ -146,18 +148,41 @@ impl GlobalLevelProgress {
             ) {
                 Ok(_) => {
                     let now_ms = self.start.elapsed().as_millis() as u64;
-                    if w <= prev_w * 0.9985 || w <= self.l_target {
-                        self.last_imprv_ms.fetch_max(now_ms, Ordering::AcqRel);
-                        self.min_loss_bits
-                            .store(f32::INFINITY.to_bits(), Ordering::Release);
-                        self.last_loss_imprv_ms.fetch_max(now_ms, Ordering::AcqRel);
+                    let min_imprv = (0.00035 * self.l_target).max(2.0);
+                    let mut anc_bits = self.imprv_anchor_w_bits.load(Ordering::Acquire);
+                    loop {
+                        let anchor_w = f32::from_bits(anc_bits);
+                        if !(prev_w >= self.l_target * 1.8
+                            || w <= anchor_w - min_imprv
+                            || w <= self.l_target)
+                        {
+                            break;
+                        }
+                        if w >= anchor_w {
+                            break;
+                        }
+                        match self.imprv_anchor_w_bits.compare_exchange_weak(
+                            anc_bits,
+                            w.to_bits(),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => {
+                                self.last_imprv_ms.fetch_max(now_ms, Ordering::AcqRel);
+                                self.min_loss_bits
+                                    .store(f32::INFINITY.to_bits(), Ordering::Release);
+                                self.last_loss_imprv_ms.fetch_max(now_ms, Ordering::AcqRel);
+                                break;
+                            }
+                            Err(actual) => anc_bits = actual,
+                        }
                     }
                     let mut hist = self.history.lock().unwrap_or_else(|p| p.into_inner());
                     if prev_w >= self.l_target * 1.8 && hist.len() == 1 {
                         hist[0] = (now_ms, w);
                     } else if hist
                         .last()
-                        .is_none_or(|&(lt, lw)| now_ms >= lt + 1500 || w <= lw * 0.997)
+                        .is_none_or(|&(lt, lw)| now_ms >= lt + 1000 || w <= lw - min_imprv)
                     {
                         hist.push((now_ms, w));
                     }
@@ -173,6 +198,19 @@ impl GlobalLevelProgress {
         self.bail_flag.load(Ordering::Acquire)
     }
 
+    fn recent_velocity(&self, elapsed_ms: u64, best_w: f32, window_ms: u64) -> f32 {
+        let hist = self.history.lock().unwrap_or_else(|p| p.into_inner());
+        let cutoff_ms = elapsed_ms.saturating_sub(window_ms);
+        let &(t0, w0) = hist
+            .iter()
+            .rev()
+            .find(|&&(t, _)| t <= cutoff_ms)
+            .or_else(|| hist.first())
+            .unwrap_or(&(0, self.init_w));
+        let dt_s = ((elapsed_ms.saturating_sub(t0)) as f32 / 1000.0).max(3.0);
+        ((w0 - best_w).max(0.0)) / dt_s
+    }
+
     pub fn should_stop(&self, solved_flag: &AtomicBool) -> bool {
         if solved_flag.load(Ordering::Acquire) || self.is_bailed() {
             return true;
@@ -181,55 +219,82 @@ impl GlobalLevelProgress {
             return false;
         }
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
+        if elapsed_ms < 5_500 {
+            return false;
+        }
         let last_ms = self.last_imprv_ms.load(Ordering::Acquire);
         let stall_ms = elapsed_ms.saturating_sub(last_ms);
+        if stall_ms < 2_500 {
+            return false;
+        }
         let last_l_ms = self.last_loss_imprv_ms.load(Ordering::Acquire).max(last_ms);
         let loss_stall_ms = elapsed_ms.saturating_sub(last_l_ms);
         let best_w = f32::from_bits(self.best_w_bits.load(Ordering::Acquire));
         let ratio = best_w / self.l_target;
-        let rem_gap = best_w - self.l_target;
+        let rem_gap = (best_w - self.l_target).max(0.0);
+        let rem_s = (self.level_budget_ms.saturating_sub(elapsed_ms)) as f32 / 1000.0;
 
-        let hard_bail = ratio > 1.025
-            && ((elapsed_ms >= 14_000 && stall_ms >= 9_000 && ratio > 1.10)
-                || (elapsed_ms >= 25_000 && stall_ms >= 14_000 && ratio > 1.055)
-                || (elapsed_ms >= 58_000 && stall_ms >= 30_000 && ratio > 1.025));
-
-        // Shape-agnostic physics Velocity/ETA stop: never triggers on near-misses (<= 1.028 * l_target).
-        let mut eta_bail = false;
-        let mut vel_dbg = 0.0_f32;
-        let min_eta_gap = 0.028 * self.l_target;
-        if !hard_bail
-            && elapsed_ms >= 26_000
-            && rem_gap > min_eta_gap
-            && stall_ms >= 16_000
-            && loss_stall_ms >= 12_000
-        {
-            let hist = self.history.lock().unwrap_or_else(|p| p.into_inner());
-            let cutoff_ms = elapsed_ms.saturating_sub(15_000);
-            let &(t0, w0) = hist
-                .iter()
-                .rev()
-                .find(|&&(t, _)| t <= cutoff_ms)
-                .or_else(|| hist.first())
-                .unwrap_or(&(0, self.init_w));
-            let dt_s = ((elapsed_ms.saturating_sub(t0)) as f32 / 1000.0).max(8.0);
-            let vel_recent = (w0 - best_w).max(0.0) / dt_s;
-            let base_w = hist
-                .first()
-                .map_or(self.init_w, |&(_, w)| w)
-                .min(self.l_target * 1.25);
-            let vel_avg = (base_w - best_w).max(0.0) / ((elapsed_ms as f32) / 1000.0).max(1.0);
-            let vel = vel_recent.max(0.35 * vel_avg);
-            vel_dbg = vel;
-            let rem_s = (self.level_budget_ms.saturating_sub(elapsed_ms)) as f32 / 1000.0;
-            if rem_gap > (3.0 * vel * rem_s).max(min_eta_gap) {
-                eta_bail = true;
+        // 4-Zone Shape-Agnostic Online Trajectory Early-Stopper (BAIL-TRAJ):
+        // Uses ONLY dimensionless compression trajectory (elapsed, stall, loss_stall, ratio, velocity).
+        let mut vel_dbg = -1.0_f32;
+        let bail_zone: Option<&'static str> = if ratio > 1.075 {
+            if stall_ms >= 3_800 && loss_stall_ms >= 3_000 {
+                Some("Z1-STALL")
+            } else if elapsed_ms >= 7_200 {
+                let v = self.recent_velocity(elapsed_ms, best_w, 5_000);
+                vel_dbg = v;
+                if v < 10.0 {
+                    Some("Z1-VEL")
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-        }
+        } else if ratio > 1.032 {
+            if elapsed_ms >= 8_500 && stall_ms >= 5_500 && loss_stall_ms >= 4_200 {
+                Some("Z2-STALL")
+            } else if elapsed_ms >= 11_000 && stall_ms >= 4_000 {
+                let v = self.recent_velocity(elapsed_ms, best_w, 7_000);
+                vel_dbg = v;
+                if v < 5.0 && rem_gap > (2.5 * v * rem_s.min(9.0)) {
+                    Some("Z2-VEL")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if ratio > 1.008 {
+            if elapsed_ms >= 13_500 && stall_ms >= 8_800 && loss_stall_ms >= 6_500 {
+                let v = self.recent_velocity(elapsed_ms, best_w, 8_000);
+                vel_dbg = v;
+                if v < 1.2 {
+                    Some("Z3-JAM")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if ratio > 1.000
+            && elapsed_ms >= 19_500
+            && stall_ms >= 12_500
+            && loss_stall_ms >= 9_000
+        {
+            let v = self.recent_velocity(elapsed_ms, best_w, 10_000);
+            vel_dbg = v;
+            if v < 0.5 {
+                Some("Z4-RAZOR")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        if hard_bail || eta_bail {
+        if let Some(kind) = bail_zone {
             if !self.bail_flag.swap(true, Ordering::AcqRel) && trace_enabled() {
-                let kind = if hard_bail { "HARD" } else { "ETA" };
                 eprintln!(
                     "[BAIL-{kind}] elapsed={:.1}s stall={:.1}s lstall={:.1}s best_w={best_w:.1} gap={rem_gap:.1} vel={vel_dbg:.2}",
                     elapsed_ms as f64 / 1000.0,
@@ -1609,7 +1674,8 @@ impl CoopWorker {
             if idx.is_multiple_of(8)
                 && (solved_flag.load(Ordering::Acquire)
                     || progress.is_bailed()
-                    || Instant::now() >= deadline)
+                    || Instant::now() >= deadline
+                    || (idx.is_multiple_of(32) && progress.should_stop(solved_flag)))
             {
                 break;
             }
@@ -1696,7 +1762,8 @@ fn separate_gls_coop(
                     if m_idx.is_multiple_of(8)
                         && (solved_flag.load(Ordering::Acquire)
                             || progress.is_bailed()
-                            || Instant::now() >= deadline)
+                            || Instant::now() >= deadline
+                            || (m_idx.is_multiple_of(32) && progress.should_stop(solved_flag)))
                     {
                         break 'outer;
                     }
@@ -2094,23 +2161,34 @@ pub fn run_gls_team(
             let mut infeas_pool: Vec<(SPSolution, f32)> = Vec::new();
             let mut shrink_idx = 0usize;
             let mut conseq_fails = 0usize;
-            let mut next_burst_trigger = if best_feas_w <= l_target * 1.008 { 4 } else { 8 };
+            let mut next_burst_trigger = if best_feas_w <= l_target * 1.025 { 2 } else { 6 };
 
             while best_feas_w > l_target
                 && !progress.should_stop(solved_flag)
                 && Instant::now() < stage2_deadline
             {
-                let step = if best_feas_w <= l_target * 1.010 {
+                let near_target = best_feas_w <= l_target * 1.025;
+                let try_direct_from_feas = infeas_pool.is_empty()
+                    || (near_target && (conseq_fails <= 2 || conseq_fails.is_multiple_of(3)));
+                let base_step = if best_feas_w <= l_target * 1.010 {
                     0.0025_f32
                 } else {
                     0.0040_f32
                 };
-                let l_next = (best_feas_w * (1.0 - step)).max(l_target);
-                let (cand_sol, cand_loss) = if infeas_pool.is_empty() {
+                let eff_step = if try_direct_from_feas && near_target {
+                    match conseq_fails {
+                        0 => base_step,
+                        1 => base_step * 0.50,
+                        _ => base_step * 0.28,
+                    }
+                } else {
+                    base_step
+                };
+                let l_next = (best_feas_w * (1.0 - eff_step)).max(l_target);
+                let (cand_sol, cand_loss) = if try_direct_from_feas {
                     master_prob.restore(&best_feas_sol);
-                    let split_pos = if shrink_idx == 0
-                        && l_next <= l_target + 0.5
-                        && best_feas_w <= l_target * 1.015
+                    let split_pos = if (conseq_fails == 0 && best_feas_w <= l_target * 1.015)
+                        || (near_target && conseq_fails == 2)
                     {
                         best_feas_w
                     } else {
@@ -2118,10 +2196,11 @@ pub fn run_gls_team(
                             &master_prob,
                             best_feas_w,
                             l_next,
-                            shrink_idx,
+                            shrink_idx.wrapping_add(conseq_fails),
                             &mut rng,
                         )
                     };
+                    let iter_lim = if near_target && conseq_fails > 0 { 120 } else { 200 };
                     shrink_strip_at_split(&mut master_prob, l_next, split_pos)?;
                     master_tracker.rebuild_from_problem(&master_prob);
                     weights.reset();
@@ -2148,7 +2227,7 @@ pub fn run_gls_team(
                         policy,
                         l_next,
                         w_jagua,
-                        200,
+                        iter_lim,
                         3,
                         enable_relax,
                         &mut rng,
@@ -2197,7 +2276,7 @@ pub fn run_gls_team(
                     infeas_pool.clear();
                     conseq_fails = 0;
                     shrink_idx += 1;
-                    next_burst_trigger = if best_feas_w <= l_target * 1.008 { 4 } else { 8 };
+                    next_burst_trigger = if best_feas_w <= l_target * 1.025 { 2 } else { 6 };
                     if trace_enabled() {
                         eprintln!("[GLS t={team_id}] S2 FEAS w={best_feas_w:.1}");
                     }
@@ -2245,8 +2324,18 @@ pub fn run_gls_team(
                             if c_next >= best_feas_w - 1e-4 {
                                 break;
                             }
-                            let sp = best_feas_w * rng.range_f32(0.05, 0.95);
                             master_prob.restore(&best_feas_sol);
+                            let sp = if c_fails == 0 && best_feas_w <= l_target * 1.012 {
+                                best_feas_w
+                            } else {
+                                choose_min_crossing_split_pos(
+                                    &master_prob,
+                                    best_feas_w,
+                                    c_next,
+                                    shrink_idx.wrapping_add(c_fails),
+                                    &mut rng,
+                                )
+                            };
                             shrink_strip_at_split(&mut master_prob, c_next, sp)?;
                             master_tracker.rebuild_from_problem(&master_prob);
                             weights.reset();
@@ -2309,9 +2398,10 @@ pub fn run_gls_team(
                             infeas_pool.clear();
                             conseq_fails = 0;
                             shrink_idx += 1;
-                            next_burst_trigger = if best_feas_w <= l_target * 1.008 { 4 } else { 8 };
+                            next_burst_trigger = if best_feas_w <= l_target * 1.025 { 2 } else { 6 };
                         } else {
-                            next_burst_trigger = conseq_fails + 12;
+                            next_burst_trigger =
+                                conseq_fails + if best_feas_w <= l_target * 1.015 { 5 } else { 10 };
                         }
                     }
                 }

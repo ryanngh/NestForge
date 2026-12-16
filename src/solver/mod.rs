@@ -531,9 +531,19 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
         let mut cached_cluster_next_sol: Option<(usize, SPSolution)> = None;
 
         if run_periodic || run_multilevel {
-            let step2_budget =
-                Duration::from_secs_f64((cfg.time_limit.as_secs_f64() * 0.14).clamp(1.2, 9.0))
-                    .min(rem_step2.mul_f64(0.25));
+            let step2_cap_s = if pre.n_ub_eff <= 9 {
+                2.0
+            } else if pre.n_ub_eff <= 14 {
+                2.8
+            } else if has_concave || weighted_solidity < 0.88 {
+                5.6
+            } else {
+                4.6
+            };
+            let step2_budget = Duration::from_secs_f64(
+                (cfg.time_limit.as_secs_f64() * 0.14).clamp(1.2, step2_cap_s),
+            )
+            .min(rem_step2.mul_f64(0.25));
             let (p_threads, m_threads) = if run_periodic && run_multilevel {
                 if num_threads >= 6 {
                     (4, (num_threads - 4).clamp(2, 8))
@@ -545,10 +555,12 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
             } else {
                 (num_threads.max(1), num_threads.clamp(1, 8))
             };
-            let p_budget = if pre.n_ub_eff >= 25 {
-                step2_budget
+            let p_budget = if pre.n_ub_eff <= 9 {
+                step2_budget.min(Duration::from_millis(1700))
+            } else if pre.n_ub_eff <= 14 {
+                step2_budget.min(Duration::from_millis(2500))
             } else {
-                step2_budget.min(Duration::from_secs(6))
+                step2_budget
             };
             let m_budget = if run_periodic {
                 step2_budget
