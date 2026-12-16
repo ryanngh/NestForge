@@ -5,7 +5,7 @@
 //! rollback, exact rigid-POI large-pair swap disruption, and cooperative multi-thread sweeps.
 
 use std::f32::consts::PI;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -45,14 +45,20 @@ pub(crate) fn trace_enabled() -> bool {
 pub struct GlobalLevelProgress {
     start: Instant,
     l_target: f32,
+    init_w: f32,
+    level_budget_ms: u64,
     enable_bailout: bool,
     best_w_bits: AtomicU32,
     last_imprv_ms: AtomicU64,
+    min_loss_bits: AtomicU32,
+    last_loss_imprv_ms: AtomicU64,
     bail_flag: AtomicBool,
+    best_sol: Mutex<Option<(f32, SPSolution)>>,
+    history: Mutex<Vec<(u64, f32)>>,
 }
 
 impl GlobalLevelProgress {
-    pub fn new(l_target: f32, init_w: f32, enable_bailout: bool) -> Self {
+    pub fn new(l_target: f32, init_w: f32, level_budget_ms: u64, enable_bailout: bool) -> Self {
         let safe_w = if init_w.is_finite() {
             init_w
         } else {
@@ -61,10 +67,64 @@ impl GlobalLevelProgress {
         Self {
             start: Instant::now(),
             l_target,
+            init_w: safe_w,
+            level_budget_ms,
             enable_bailout,
             best_w_bits: AtomicU32::new(safe_w.to_bits()),
             last_imprv_ms: AtomicU64::new(0),
+            min_loss_bits: AtomicU32::new(f32::INFINITY.to_bits()),
+            last_loss_imprv_ms: AtomicU64::new(0),
             bail_flag: AtomicBool::new(false),
+            best_sol: Mutex::new(None),
+            history: Mutex::new(vec![(0, safe_w)]),
+        }
+    }
+
+    pub fn report_solution(&self, w: f32, sol: &SPSolution) {
+        self.report_width(w);
+        if !w.is_finite() {
+            return;
+        }
+        let mut guard = self.best_sol.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.as_ref().is_none_or(|(bw, _)| w < *bw - 0.05) {
+            *guard = Some((w, sol.clone()));
+        }
+    }
+
+    pub fn global_best_solution(&self) -> Option<(f32, SPSolution)> {
+        let guard = self.best_sol.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clone()
+    }
+
+    pub fn report_infeas_loss(&self, w_attempt: f32, loss: f32) {
+        if !(loss > 0.0 && loss.is_finite()) {
+            return;
+        }
+        let best_w = f32::from_bits(self.best_w_bits.load(Ordering::Relaxed));
+        if w_attempt > best_w * 1.001 {
+            return;
+        }
+        let mut cur_bits = self.min_loss_bits.load(Ordering::Acquire);
+        loop {
+            let prev_loss = f32::from_bits(cur_bits);
+            if loss >= prev_loss {
+                break;
+            }
+            match self.min_loss_bits.compare_exchange_weak(
+                cur_bits,
+                loss.to_bits(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if !prev_loss.is_finite() || loss <= prev_loss * 0.85 {
+                        self.last_loss_imprv_ms
+                            .fetch_max(self.start.elapsed().as_millis() as u64, Ordering::AcqRel);
+                    }
+                    break;
+                }
+                Err(actual) => cur_bits = actual,
+            }
         }
     }
 
@@ -85,9 +145,21 @@ impl GlobalLevelProgress {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    let now_ms = self.start.elapsed().as_millis() as u64;
                     if w <= prev_w * 0.9985 || w <= self.l_target {
-                        self.last_imprv_ms
-                            .fetch_max(self.start.elapsed().as_millis() as u64, Ordering::AcqRel);
+                        self.last_imprv_ms.fetch_max(now_ms, Ordering::AcqRel);
+                        self.min_loss_bits
+                            .store(f32::INFINITY.to_bits(), Ordering::Release);
+                        self.last_loss_imprv_ms.fetch_max(now_ms, Ordering::AcqRel);
+                    }
+                    let mut hist = self.history.lock().unwrap_or_else(|p| p.into_inner());
+                    if prev_w >= self.l_target * 1.8 && hist.len() == 1 {
+                        hist[0] = (now_ms, w);
+                    } else if hist
+                        .last()
+                        .is_none_or(|&(lt, lw)| now_ms >= lt + 1500 || w <= lw * 0.997)
+                    {
+                        hist.push((now_ms, w));
                     }
                     break;
                 }
@@ -111,18 +183,58 @@ impl GlobalLevelProgress {
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
         let last_ms = self.last_imprv_ms.load(Ordering::Acquire);
         let stall_ms = elapsed_ms.saturating_sub(last_ms);
+        let last_l_ms = self.last_loss_imprv_ms.load(Ordering::Acquire).max(last_ms);
+        let loss_stall_ms = elapsed_ms.saturating_sub(last_l_ms);
         let best_w = f32::from_bits(self.best_w_bits.load(Ordering::Acquire));
         let ratio = best_w / self.l_target;
-        if ratio > 1.018
-            && ((elapsed_ms >= 18_000 && stall_ms >= 10_000 && ratio > 1.09)
-                || (elapsed_ms >= 32_000 && stall_ms >= 18_000 && ratio > 1.045)
-                || (elapsed_ms >= 55_000 && stall_ms >= 30_000 && ratio > 1.018))
+        let rem_gap = best_w - self.l_target;
+
+        let hard_bail = ratio > 1.025
+            && ((elapsed_ms >= 14_000 && stall_ms >= 9_000 && ratio > 1.10)
+                || (elapsed_ms >= 25_000 && stall_ms >= 14_000 && ratio > 1.055)
+                || (elapsed_ms >= 58_000 && stall_ms >= 30_000 && ratio > 1.025));
+
+        // Shape-agnostic physics Velocity/ETA stop: never triggers on near-misses (<= 1.028 * l_target).
+        let mut eta_bail = false;
+        let mut vel_dbg = 0.0_f32;
+        let min_eta_gap = 0.028 * self.l_target;
+        if !hard_bail
+            && elapsed_ms >= 26_000
+            && rem_gap > min_eta_gap
+            && stall_ms >= 16_000
+            && loss_stall_ms >= 12_000
         {
+            let hist = self.history.lock().unwrap_or_else(|p| p.into_inner());
+            let cutoff_ms = elapsed_ms.saturating_sub(15_000);
+            let &(t0, w0) = hist
+                .iter()
+                .rev()
+                .find(|&&(t, _)| t <= cutoff_ms)
+                .or_else(|| hist.first())
+                .unwrap_or(&(0, self.init_w));
+            let dt_s = ((elapsed_ms.saturating_sub(t0)) as f32 / 1000.0).max(8.0);
+            let vel_recent = (w0 - best_w).max(0.0) / dt_s;
+            let base_w = hist
+                .first()
+                .map_or(self.init_w, |&(_, w)| w)
+                .min(self.l_target * 1.25);
+            let vel_avg = (base_w - best_w).max(0.0) / ((elapsed_ms as f32) / 1000.0).max(1.0);
+            let vel = vel_recent.max(0.35 * vel_avg);
+            vel_dbg = vel;
+            let rem_s = (self.level_budget_ms.saturating_sub(elapsed_ms)) as f32 / 1000.0;
+            if rem_gap > (3.0 * vel * rem_s).max(min_eta_gap) {
+                eta_bail = true;
+            }
+        }
+
+        if hard_bail || eta_bail {
             if !self.bail_flag.swap(true, Ordering::AcqRel) && trace_enabled() {
+                let kind = if hard_bail { "HARD" } else { "ETA" };
                 eprintln!(
-                    "[BAIL] elapsed={:.1}s stall={:.1}s best_w={best_w:.1} (ratio={ratio:.4})",
+                    "[BAIL-{kind}] elapsed={:.1}s stall={:.1}s lstall={:.1}s best_w={best_w:.1} gap={rem_gap:.1} vel={vel_dbg:.2}",
                     elapsed_ms as f64 / 1000.0,
-                    stall_ms as f64 / 1000.0
+                    stall_ms as f64 / 1000.0,
+                    loss_stall_ms as f64 / 1000.0,
                 );
             }
             return true;
@@ -959,7 +1071,7 @@ enum CdAxis {
 impl CdAxis {
     #[inline]
     fn random(rng: &mut FastRng, wiggle: bool) -> Self {
-        let idx = rng.range_usize(if wiggle { 6 } else { 4 });
+        let idx = rng.range_usize(if wiggle { 5 } else { 4 });
         match idx {
             0 => Self::Horiz,
             1 => Self::Vert,
@@ -1112,20 +1224,20 @@ pub(crate) fn search_best_move_for_item(
     for _ in 0..25 {
         let (theta, rot_bbox) = if allow_cont_rot {
             let p = rng.next_f32();
-            if p < 0.30 {
+            if p < 0.35 {
                 let th = if rng.next_f32() < 0.75 { cur_theta } else { cur_flip_theta };
                 (th, rotated_bbox_fast(base_shape.as_ref(), th))
-            } else if p < 0.58 {
-                let th = (cur_theta + rng.normal_approx() * 0.25).rem_euclid(TWO_PI);
+            } else if p < 0.70 {
+                let th = (cur_theta + rng.normal_approx() * 0.10).rem_euclid(TWO_PI);
                 (th, rotated_bbox_fast(base_shape.as_ref(), th))
-            } else if p < 0.80 {
-                let th = rng.range_f32(0.0, TWO_PI);
-                (th, rotated_bbox_fast(base_shape.as_ref(), th))
-            } else {
+            } else if p < 0.90 {
                 let ra = angs[rng.range_usize(angs.len())];
                 (ra.theta, ra.rot_bbox)
+            } else {
+                let th = rng.range_f32(0.0, TWO_PI);
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
             }
-        } else if cur_oblique && rng.next_f32() < 0.40 {
+        } else if cur_oblique && rng.next_f32() < 0.45 {
             let th = if rng.next_f32() < 0.75 { cur_theta } else { cur_flip_theta };
             (th, rotated_bbox_fast(base_shape.as_ref(), th))
         } else {
@@ -1156,17 +1268,20 @@ pub(crate) fn search_best_move_for_item(
     for _ in 0..50 {
         let (theta, rot_bbox) = if allow_cont_rot {
             let p = rng.next_f32();
-            if p < 0.30 {
+            if p < 0.35 {
                 let th = if rng.next_f32() < 0.5 { cur_theta } else { cur_flip_theta };
                 (th, rotated_bbox_fast(base_shape.as_ref(), th))
-            } else if p < 0.65 {
-                let th = rng.range_f32(0.0, TWO_PI);
-                (th, rotated_bbox_fast(base_shape.as_ref(), th))
-            } else {
+            } else if p < 0.70 {
                 let ra = angs[rng.range_usize(angs.len())];
                 (ra.theta, ra.rot_bbox)
+            } else if p < 0.85 {
+                let th = (cur_theta + rng.normal_approx() * 0.12).rem_euclid(TWO_PI);
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
+            } else {
+                let th = rng.range_f32(0.0, TWO_PI);
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
             }
-        } else if cur_oblique && rng.next_f32() < 0.30 {
+        } else if cur_oblique && rng.next_f32() < 0.35 {
             let th = if rng.next_f32() < 0.5 { cur_theta } else { cur_flip_theta };
             (th, rotated_bbox_fast(base_shape.as_ref(), th))
         } else {
@@ -1724,8 +1839,42 @@ fn separate_gls_coop(
     (min_loss_sol, min_loss)
 }
 
+/// Chooses a low-crossing vertical seam in `[0.14 * W, 0.92 * W]` to minimize initial
+/// overlap energy when shrinking the strip width from `best_feas_w` to `l_next`.
+fn choose_min_crossing_split_pos(
+    prob: &SPProblem,
+    best_feas_w: f32,
+    l_next: f32,
+    shrink_idx: usize,
+    rng: &mut FastRng,
+) -> f32 {
+    if shrink_idx % 6 == 5 {
+        return best_feas_w * rng.range_f32(0.20, 0.90);
+    }
+    const K: usize = 24;
+    let delta = (best_feas_w - l_next).max(1.0);
+    let mut cands: [(f32, f32); K] = [(0.0, 0.0); K];
+    for (k, slot) in cands.iter_mut().enumerate() {
+        let x = best_feas_w * (0.14 + 0.78 * (k as f32) / ((K - 1) as f32));
+        *slot = (0.0, x);
+    }
+    for pi in prob.layout().placed_items().values() {
+        let bb = pi.shape().bbox();
+        let h = bb.height().max(1.0);
+        for (cost, x) in &mut cands {
+            if bb.x_min < *x + 0.5 * delta && bb.x_max > *x - delta {
+                *cost += h;
+            }
+        }
+    }
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let base_x = cands[shrink_idx % 3].1;
+    (base_x + rng.range_f32(-6.0, 6.0)).clamp(0.10 * best_feas_w, 0.96 * best_feas_w)
+}
+
 /// Runs a cooperative 3-stage GLS team (Stage 1 Coarse Exploration -> Stage 2 Interleaved
 /// Fine Exploration & Micro-Compression Burst -> Stage 3 Time-Decay Compression).
+#[allow(clippy::too_many_arguments)]
 pub fn run_gls_team(
     pre: &PreprocessedProblem,
     instance: &SPInstance,
@@ -1736,6 +1885,7 @@ pub fn run_gls_team(
     team_id: usize,
     seed: u64,
     enable_relax: bool,
+    allow_elite_follow: bool,
     deadline: Instant,
     solved_flag: &AtomicBool,
     progress: &GlobalLevelProgress,
@@ -1747,7 +1897,7 @@ pub fn run_gls_team(
 
     let mut best_feas_sol = init_sol;
     let mut best_feas_w = best_feas_sol.strip_width();
-    progress.report_width(best_feas_w);
+    progress.report_solution(best_feas_w, &best_feas_sol);
 
     if trace_enabled() {
         eprintln!(
@@ -1896,7 +2046,7 @@ pub fn run_gls_team(
                 if cand_loss == 0.0 {
                     best_feas_sol = cand_sol;
                     best_feas_w = l_next;
-                    progress.report_width(best_feas_w);
+                    progress.report_solution(best_feas_w, &best_feas_sol);
                     infeas_pool.clear();
                     conseq_fails = 0;
                     if trace_enabled() {
@@ -1912,6 +2062,22 @@ pub fn run_gls_team(
                 } else {
                     push_infeas(&mut infeas_pool, cand_sol, cand_loss, 24);
                     conseq_fails += 1;
+                    // Only the single designated follower worker may adopt global elite,
+                    // keeping all primary team basins 100% independent.
+                    if allow_elite_follow
+                        && conseq_fails >= 4
+                        && let Some((gw, gsol)) = progress.global_best_solution()
+                        && gw < best_feas_w * 0.980
+                    {
+                        best_feas_sol = gsol;
+                        best_feas_w = gw;
+                        infeas_pool.clear();
+                        conseq_fails = 0;
+                        if trace_enabled() {
+                            eprintln!("[GLS t={team_id}] S1 FOLLOW -> w={best_feas_w:.1}");
+                        }
+                        continue;
+                    }
                     if conseq_fails >= 6 {
                         break;
                     }
@@ -1941,19 +2107,21 @@ pub fn run_gls_team(
                 };
                 let l_next = (best_feas_w * (1.0 - step)).max(l_target);
                 let (cand_sol, cand_loss) = if infeas_pool.is_empty() {
+                    master_prob.restore(&best_feas_sol);
                     let split_pos = if shrink_idx == 0
                         && l_next <= l_target + 0.5
                         && best_feas_w <= l_target * 1.015
                     {
                         best_feas_w
-                    } else if shrink_idx.is_multiple_of(3) {
-                        best_feas_w * 0.5
-                    } else if shrink_idx % 3 == 1 {
-                        best_feas_w * rng.range_f32(0.20, 0.80)
                     } else {
-                        best_feas_w * rng.range_f32(0.85, 1.00)
+                        choose_min_crossing_split_pos(
+                            &master_prob,
+                            best_feas_w,
+                            l_next,
+                            shrink_idx,
+                            &mut rng,
+                        )
                     };
-                    master_prob.restore(&best_feas_sol);
                     shrink_strip_at_split(&mut master_prob, l_next, split_pos)?;
                     master_tracker.rebuild_from_problem(&master_prob);
                     weights.reset();
@@ -2025,7 +2193,7 @@ pub fn run_gls_team(
                 if cand_loss == 0.0 {
                     best_feas_sol = cand_sol;
                     best_feas_w = l_next;
-                    progress.report_width(best_feas_w);
+                    progress.report_solution(best_feas_w, &best_feas_sol);
                     infeas_pool.clear();
                     conseq_fails = 0;
                     shrink_idx += 1;
@@ -2041,8 +2209,23 @@ pub fn run_gls_team(
                         return Ok(Some(verified));
                     }
                 } else {
+                    progress.report_infeas_loss(l_next, cand_loss);
                     push_infeas(&mut infeas_pool, cand_sol, cand_loss, 32);
                     conseq_fails += 1;
+                    if allow_elite_follow
+                        && conseq_fails >= 6
+                        && let Some((gw, gsol)) = progress.global_best_solution()
+                        && gw < best_feas_w * 0.985
+                    {
+                        best_feas_sol = gsol;
+                        best_feas_w = gw;
+                        infeas_pool.clear();
+                        conseq_fails = 0;
+                        if trace_enabled() {
+                            eprintln!("[GLS t={team_id}] S2 FOLLOW -> w={best_feas_w:.1}");
+                        }
+                        continue;
+                    }
 
                     if best_feas_w <= l_target * 1.025 && conseq_fails >= next_burst_trigger {
                         let burst_deadline =
@@ -2103,7 +2286,7 @@ pub fn run_gls_team(
                             if c_loss == 0.0 {
                                 best_feas_sol = c_sol;
                                 best_feas_w = c_next;
-                                progress.report_width(best_feas_w);
+                                progress.report_solution(best_feas_w, &best_feas_sol);
                                 burst_improved = true;
                                 c_fails = 0;
                                 if trace_enabled() {
@@ -2202,7 +2385,7 @@ pub fn run_gls_team(
             if comp_loss == 0.0 {
                 best_feas_sol = comp_sol;
                 best_feas_w = comp_next;
-                progress.report_width(best_feas_w);
+                progress.report_solution(best_feas_w, &best_feas_sol);
                 if trace_enabled() {
                     eprintln!("[GLS t={team_id}] S3 CMPR FEAS w={best_feas_w:.1}");
                 }

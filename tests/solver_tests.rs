@@ -1,6 +1,20 @@
 use std::f64::consts::PI;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+fn resolve_train_dir() -> PathBuf {
+    for cand in [
+        Path::new("train"),
+        Path::new("../dataset/train"),
+        Path::new("dataset/dataset"),
+        Path::new(r"d:\Project\Hackathon\dataset\train"),
+    ] {
+        if cand.join("set_000000.json").is_file() {
+            return cand.to_path_buf();
+        }
+    }
+    PathBuf::from("train")
+}
 
 use nestforge::checker::{CheckerConfig, verify_solution};
 use nestforge::export::{format_solution_json, write_solution_json};
@@ -172,7 +186,7 @@ fn test_impossible_oversized_piece_returns_zero_valid() {
 
 #[test]
 fn test_real_train_smoke_and_deadline_respect() {
-    let dataset_dir = Path::new(r"d:\Project\Hackathon\dataset\train");
+    let dataset_dir = resolve_train_dir();
     for (fname, min_n) in [("set_000563.json", 4usize), ("set_000549.json", 8usize)] {
         let input = ProblemInput::from_file(&dataset_dir.join(fname)).unwrap();
         let pre = PreprocessedProblem::new(input).unwrap();
@@ -202,7 +216,7 @@ fn test_real_train_smoke_and_deadline_respect() {
 
 #[test]
 fn test_periodic_tile_unroll_and_checker_strict() {
-    let input = ProblemInput::from_file(Path::new(r"d:\Project\Hackathon\dataset\train\set_000339.json")).unwrap();
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000339.json")).unwrap();
     let pre = PreprocessedProblem::new(input).unwrap();
     let cde_cfg = default_cde_config();
     let base_items = pre
@@ -275,7 +289,7 @@ fn test_periodic_tile_unroll_and_checker_strict() {
 
 #[test]
 fn test_collision_tracker_exact_zero_no_f32_drift() {
-    let input = ProblemInput::from_file(Path::new(r"d:\Project\Hackathon\dataset\train\set_000294.json")).unwrap();
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000294.json")).unwrap();
     let pre = PreprocessedProblem::new(input).unwrap();
     let cde_cfg = default_cde_config();
     let base_items = pre
@@ -350,7 +364,7 @@ fn test_collision_tracker_exact_zero_no_f32_drift() {
 #[test]
 fn test_ablation_flags_no_gls_and_no_periodic() {
     let input =
-        ProblemInput::from_file(Path::new(r"d:\Project\Hackathon\dataset\train\set_000563.json"))
+        ProblemInput::from_file(&resolve_train_dir().join("set_000563.json"))
             .unwrap();
     let pre = PreprocessedProblem::new(input).unwrap();
 
@@ -526,7 +540,7 @@ fn test_blf_deadline_and_atomic_checkpoint() {
 
 #[test]
 fn test_cluster_coarsen_valid_and_gain() {
-    let input = ProblemInput::from_file(Path::new(r"d:\Project\Hackathon\dataset\train\set_000000.json")).unwrap();
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000000.json")).unwrap();
     let pre = PreprocessedProblem::new(input).unwrap();
     let cde_cfg = default_cde_config();
     let base_items = pre
@@ -576,7 +590,7 @@ fn test_cluster_filter_rigid_move() {
     use jagua_rs::collision_detection::hazards::HazKey;
     use jagua_rs::geometry::geo_traits::TransformableFrom;
 
-    let input = ProblemInput::from_file(Path::new(r"d:\Project\Hackathon\dataset\train\set_000000.json")).unwrap();
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000000.json")).unwrap();
     let pre = PreprocessedProblem::new(input).unwrap();
     let cde_cfg = default_cde_config();
     let base_items = pre
@@ -643,7 +657,7 @@ fn test_cluster_filter_rigid_move() {
 
 #[test]
 fn test_relax_reduces_overlap_after_shrink() {
-    let input = ProblemInput::from_file(Path::new(r"d:\Project\Hackathon\dataset\train\set_000549.json")).unwrap();
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000549.json")).unwrap();
     let pre = PreprocessedProblem::new(input).unwrap();
     let cde_cfg = default_cde_config();
     let base_items = pre

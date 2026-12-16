@@ -1,13 +1,15 @@
 //! Step 1: Fast Constructive Placer (2-tier CDE BLF + warm-start + multi-order + binary search).
 
+use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use jagua_rs::collision_detection::CDEngine;
 use jagua_rs::collision_detection::hazards::filter::NoFilter;
-use jagua_rs::entities::Item;
+use jagua_rs::entities::{Item, PItemKey};
 use jagua_rs::geometry::DTransformation;
 use jagua_rs::geometry::geo_traits::TransformableFrom;
 use jagua_rs::geometry::primitives::{Point, Rect, SPolygon};
@@ -19,6 +21,37 @@ use crate::export::{build_solution_output, extract_poses_from_jagua_solution};
 use crate::model::{PieceShape, SolutionOutput};
 use crate::preprocess::{PreprocessedProblem, default_cde_config};
 use crate::solver::rng::FastRng;
+
+thread_local! {
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+pub fn set_cancel_flag(flag: Option<Arc<AtomicBool>>) {
+    CANCEL.with(|c| *c.borrow_mut() = flag);
+}
+
+pub struct CancelGuard;
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        set_cancel_flag(None);
+    }
+}
+
+pub fn bind_cancel_flag(flag: Option<Arc<AtomicBool>>) -> CancelGuard {
+    set_cancel_flag(flag);
+    CancelGuard
+}
+
+#[inline]
+pub fn cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
+}
+
+#[inline]
+pub fn should_abort(deadline: Option<Instant>) -> bool {
+    cancelled() || deadline.is_some_and(|d| Instant::now() >= d)
+}
 
 pub const EPS_IN: f32 = 2e-3;
 const TWO_PI: f32 = 2.0 * PI;
@@ -169,6 +202,40 @@ impl PieceOrientCache {
             }
         }
         best_th
+    }
+
+    /// Clones this orientation cache and injects extra candidate angles per piece type
+    /// (e.g., optimal oblique interlocking angles discovered by pairwise tiling search).
+    pub fn with_extra_angles(
+        &self,
+        pre: &PreprocessedProblem,
+        instance: &SPInstance,
+        extra_by_type: &[Vec<f32>],
+    ) -> Self {
+        let w_jagua = pre.w_jagua_case_a();
+        let mut out = self.clone();
+        for (t, extras) in extra_by_type.iter().enumerate() {
+            if t >= out.angles_by_type.len() || out.is_circle[t] || extras.is_empty() {
+                continue;
+            }
+            let shape_cd = instance.item(t).shape_cd();
+            let list = &mut out.angles_by_type[t];
+            for &raw_th in extras {
+                let th = raw_th.rem_euclid(TWO_PI);
+                let dup = list.iter().any(|ra| {
+                    let d = (ra.theta - th).abs();
+                    d.min(TWO_PI - d) < 0.03
+                });
+                if dup {
+                    continue;
+                }
+                let rot_bbox = rotated_bbox_fast(shape_cd, th);
+                if rot_bbox.height() + 2.0 * EPS_IN <= w_jagua {
+                    list.push(RotatedAngle { theta: th, rot_bbox });
+                }
+            }
+        }
+        out
     }
 }
 
@@ -540,7 +607,7 @@ fn construct_blf_remaining_inner(
         let angs = &cache.angles_by_type[type_idx];
 
         for copy_i in 0..qty {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            if should_abort(deadline) {
                 return Ok(None);
             }
             let top_down = match v_bias {
@@ -554,7 +621,7 @@ fn construct_blf_remaining_inner(
             for attempt in 0..3 {
                 let cde = prob.layout().cde();
                 for (angle_idx, ra) in angs.iter().enumerate() {
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                    if should_abort(deadline) {
                         return Ok(None);
                     }
                     let Some(bounds) = translation_bounds(ra.rot_bbox, l_cap, w_jagua) else {
@@ -584,7 +651,7 @@ fn construct_blf_remaining_inner(
                     let mut all_hits: Vec<f32> = Vec::new();
 
                     loop {
-                        if col.is_multiple_of(8) && deadline.is_some_and(|d| Instant::now() >= d) {
+                        if col.is_multiple_of(8) && should_abort(deadline) {
                             return Ok(None);
                         }
                         let tx_col = tx_min + (col as f32) * dx;
@@ -860,4 +927,98 @@ pub fn find_initial_n0(
         step90_cache,
         axis4_cache,
     })
+}
+
+/// Tail-End Local Repack: keeps tightly packed left bulk (`bbox.x_max <= 0.70 * orig_w`) fixed
+/// and repacks only the rightmost ~30% tail items in parallel across 6 diverse BLF strategies
+/// within a strict 280 ms cap. Zero risk: returns `Some` only when width strictly improves.
+pub fn repack_tail_blf(
+    pre: &PreprocessedProblem,
+    base_items: &[Arc<Item>],
+    sol: &SPSolution,
+    n_sets: usize,
+    cache: &PieceOrientCache,
+    deadline: Option<Instant>,
+) -> Result<Option<(SPSolution, f32)>> {
+    let orig_w = sol.strip_width();
+    let l_target = pre.l_target_case_a();
+    if !orig_w.is_finite() || orig_w <= l_target || orig_w > l_target * 1.13 {
+        return Ok(None);
+    }
+    if should_abort(deadline) {
+        return Ok(None);
+    }
+
+    let cde_cfg = default_cde_config();
+    let inst =
+        pre.build_jagua_instance_from_items(base_items, n_sets, (orig_w * 1.05).max(l_target + 50.0), cde_cfg)?;
+    let x_keep = 0.70 * orig_w;
+
+    let mut probe = SPProblem::new(inst.clone())?;
+    probe.restore(sol);
+    let tail_count = probe
+        .layout()
+        .placed_items()
+        .values()
+        .filter(|pi| pi.shape().bbox().x_max > x_keep)
+        .count();
+    if !(4..=160).contains(&tail_count) {
+        return Ok(None);
+    }
+
+    let cap_deadline = Instant::now() + Duration::from_millis(280);
+    let repack_deadline = match deadline {
+        Some(d) => d.min(cap_deadline),
+        None => cap_deadline,
+    };
+
+    let combos = [
+        (OrderStrategy::ConvexHullAreaDesc, VerticalBias::BottomLeft, BlfObjective::MinXMax),
+        (OrderStrategy::AreaDesc, VerticalBias::TopLeft, BlfObjective::MinXMax),
+        (OrderStrategy::DiameterDesc, VerticalBias::Alternating, BlfObjective::MinXMax),
+        (OrderStrategy::ConcaveFirst, VerticalBias::BottomLeft, BlfObjective::MinXMin),
+        (OrderStrategy::PerimeterDesc, VerticalBias::Alternating, BlfObjective::MinXMin),
+        (
+            OrderStrategy::Jittered(0x5EED_7A11 ^ (n_sets as u64)),
+            VerticalBias::TopLeft,
+            BlfObjective::MinXMax,
+        ),
+    ];
+
+    let candidates: Vec<Option<(SPSolution, f32)>> = combos
+        .par_iter()
+        .map(|&(ord, bias, obj)| {
+            if should_abort(Some(repack_deadline)) {
+                return None;
+            }
+            let mut prob = SPProblem::new(inst.clone()).ok()?;
+            prob.restore(sol);
+            let tail_pks: Vec<PItemKey> = prob
+                .layout()
+                .placed_items()
+                .iter()
+                .filter_map(|(pk, pi)| {
+                    if pi.shape().bbox().x_max > x_keep {
+                        Some(pk)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for pk in tail_pks {
+                prob.remove_item(pk);
+            }
+            construct_blf_remaining(pre, &mut prob, cache, ord, bias, obj, Some(repack_deadline))
+                .ok()
+                .flatten()
+        })
+        .collect();
+
+    let mut best: Option<(SPSolution, f32)> = None;
+    for cand in candidates.into_iter().flatten() {
+        if cand.1 < orig_w - 1.0 && best.as_ref().is_none_or(|(_, bw)| cand.1 < *bw) {
+            best = Some(cand);
+        }
+    }
+    Ok(best)
 }

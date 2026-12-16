@@ -148,7 +148,7 @@ pub fn relax_problem_in_place(
         })
         .collect();
 
-    let allow_rot_policy = policy == RotationPolicy::Continuous3D;
+    let allow_rot_policy = matches!(policy, RotationPolicy::Continuous3D | RotationPolicy::Axis8);
     let layout = prob.layout();
     let mut items: Vec<RelaxItem> = (0..n)
         .map(|id| {

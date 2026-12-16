@@ -1032,7 +1032,7 @@ fn separate_periodic(
 }
 
 fn choose_tile_k_candidates(pre: &PreprocessedProblem, cache: &PieceOrientCache) -> Vec<usize> {
-    if pre.n_ub_eff < 12 || pre.pieces_per_set > 110 {
+    if pre.n_ub_eff < 6 || pre.pieces_per_set > 110 {
         return Vec::new();
     }
     let p_real_1 = (pre.l_target_case_a() / (pre.n_ub_eff as f32)) / 0.86;

@@ -626,7 +626,18 @@ fn test_preprocess_matches_val_benchmark_30_metrics() {
         ("set_000749.json", 210_781.997, 9_297.025, 42usize, 41usize),
         ("set_000902.json", 472_707.936, 16_174.675, 19usize, 18usize),
     ];
-    let dataset_dir = Path::new(r"d:\Project\Hackathon\dataset\train");
+    let candidate_dirs = [
+        Path::new("train"),
+        Path::new("../dataset/train"),
+        Path::new("dataset/dataset"),
+        Path::new(r"d:\Project\Hackathon\dataset\train"),
+    ];
+    let Some(dataset_dir) = candidate_dirs
+        .into_iter()
+        .find(|d| d.join("set_000622.json").is_file())
+    else {
+        return;
+    };
     for (fname, exp_a, exp_p, exp_ub, exp_ub_eff) in cases {
         let p = dataset_dir.join(fname);
         let input = ProblemInput::from_file(&p).unwrap();

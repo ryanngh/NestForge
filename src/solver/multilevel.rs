@@ -4,7 +4,8 @@
 //! then melts back to individual pieces for Step 3 GLS.
 
 use std::f32::consts::{FRAC_PI_2, PI};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -25,7 +26,8 @@ use crate::model::{PieceShape, SolutionOutput};
 use crate::preprocess::{PreprocessedProblem, default_cde_config};
 use crate::solver::constructive::{
     BlfObjective, EPS_IN, OrderStrategy, PieceOrientCache, RotationPolicy, VerticalBias,
-    construct_blf_remaining, export_and_verify_case_a, rotated_bbox_fast, translation_bounds,
+    bind_cancel_flag, cancelled, construct_blf_remaining, export_and_verify_case_a,
+    repack_tail_blf, rotated_bbox_fast, should_abort, translation_bounds,
 };
 use crate::solver::gls::{
     CollisionTracker, GlsWeights, PoleSoA, adaptive_coordinate_descent, container_overlap_penalty,
@@ -269,7 +271,7 @@ fn measure_cluster_tile_pitch(
     let vx = x_hi.min(pw).max(1.0);
 
     // 2. Vertical pitch vy (coarse scan first to catch non-monotonic concave hooks, then bisect).
-    let n_nbr = ((pw / vx).ceil() as i32).clamp(1, 2);
+    let n_nbr = ((pw / vx).ceil() as i32).clamp(1, 8);
     let mut row_free = |sy: f32| -> bool {
         for k in -n_nbr..=n_nbr {
             if !cluster_free((k as f32) * vx, sy) {
@@ -479,7 +481,7 @@ fn discover_tiling_pairs_for_type(
                 }
             }
             let vx = xhi.min(pw).max(1.0);
-            let n_nbr = ((pw / vx).ceil() as i32).clamp(1, 2);
+            let n_nbr = ((pw / vx).ceil() as i32).clamp(1, 8);
             let mut row_free = |sy: f32| -> bool {
                 for k in -n_nbr..=n_nbr {
                     if !pair_free((k as f32) * vx, sy) {
@@ -515,22 +517,51 @@ fn discover_tiling_pairs_for_type(
             let vy = yhi.min(ph).max(1.0);
             prob.remove_item(pk1);
 
-            let tile_fill = (area2 / (vx * vy)).min(1.0);
+            // Reject extreme diagonal skew parallelograms whose overhang destroys finite-block packing.
+            if pw > vx * 1.45 || ph > vy * 1.45 {
+                continue;
+            }
+            let m_pairs = ((pre.pieces[t].quantity * pre.n_ub_eff) / 2).max(1) as f32;
+            let finite_block_fill = |bw: f32, bh: f32, px: f32, py: f32| -> f32 {
+                if bh + 2.0 * EPS_IN > w_jagua {
+                    return 0.0;
+                }
+                let max_r = (((w_jagua - 2.0 - bh).max(0.0) / py).floor() as usize + 1).clamp(1, m_pairs as usize);
+                let mut best_bf = 0.0_f32;
+                for r in 1..=max_r {
+                    let rf = r as f32;
+                    let cf = (m_pairs / rf).ceil();
+                    let block_h = bh + (rf - 1.0) * py;
+                    let block_w = bw + (cf - 1.0) * px;
+                    let bf = (m_pairs * area2) / (block_w * block_h).max(1.0);
+                    if bf > best_bf {
+                        best_bf = bf;
+                    }
+                }
+                best_bf.min(1.0)
+            };
+            let tile_fill = finite_block_fill(pw, ph, vx, vy)
+                .max(finite_block_fill(ph, pw, vy, vx))
+                .min((area2 / (vx * vy)).min(1.0));
             let sf0 = if ph + 2.0 * EPS_IN <= w_jagua {
                 let avail = (w_jagua - 2.0 - ph).max(0.0);
                 let nr = (avail / vy).floor() + 1.0;
-                (nr * area2) / (vx * w_jagua)
+                let cols = (m_pairs / nr.max(1.0)).ceil();
+                let block_w = pw + (cols - 1.0) * vx;
+                (m_pairs * area2) / (block_w * w_jagua).max(1.0)
             } else {
                 0.0
             };
             let sf90 = if pw + 2.0 * EPS_IN <= w_jagua {
                 let avail = (w_jagua - 2.0 - pw).max(0.0);
                 let nr = (avail / vx).floor() + 1.0;
-                (nr * area2) / (vy * w_jagua)
+                let cols = (m_pairs / nr.max(1.0)).ceil();
+                let block_w = ph + (cols - 1.0) * vy;
+                (m_pairs * area2) / (block_w * w_jagua).max(1.0)
             } else {
                 0.0
             };
-            let sheet_fill = sf0.max(sf90);
+            let sheet_fill = sf0.max(sf90).min(1.0);
             hits.push(PairHit {
                 th0,
                 dx: tx1 - tx0,
@@ -676,6 +707,443 @@ fn discover_tiling_pairs_for_type(
     Ok(out)
 }
 
+/// Discovers interlocking 2-piece cross-type lattice pairs `(t_a, t_b)` (e.g., Left/Right mirrors
+/// or complementary curved pieces when flipping is forbidden), scored by true finite-block density.
+fn discover_cross_tiling_pairs(
+    pre: &PreprocessedProblem,
+    base_items: &[Arc<Item>],
+    t_a: usize,
+    t_b: usize,
+    single_fill_a: f32,
+    single_fill_b: f32,
+    deadline: Instant,
+) -> Result<Vec<ClusterTemplate>> {
+    let shape_a = base_items[t_a].shape_cd();
+    let shape_b = base_items[t_b].shape_cd();
+    let area_a = base_items[t_a].area();
+    let area_b = base_items[t_b].area();
+    let area2 = (area_a + area_b).max(1.0);
+    let weighted_single_fill = (area_a * single_fill_a + area_b * single_fill_b) / area2;
+    let w_jagua = pre.w_jagua_case_a();
+    let diam = shape_a.diameter().max(shape_b.diameter()).max(10.0);
+    let strip_dim = (diam * 8.0 + 400.0).max(2000.0);
+    let margin = strip_dim * 0.45;
+    let cde_cfg = default_cde_config();
+
+    let items: Vec<(Arc<Item>, usize)> = base_items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| (Arc::clone(it), if i == t_a || i == t_b { 1 } else { 0 }))
+        .collect();
+    let strip = Strip::new(
+        strip_dim,
+        cde_cfg,
+        ShapeModifyConfig {
+            offset: None,
+            simplify_tolerance: None,
+            narrow_concavity_cutoff: None,
+        },
+        strip_dim,
+    )?;
+    let mut prob = SPProblem::new(SPInstance::new(items, strip))?;
+    let mut s0 = shape_a.as_ref().clone();
+    let mut s1 = shape_b.as_ref().clone();
+
+    let m_pairs = (pre.pieces[t_a].quantity * pre.n_ub_eff)
+        .min(pre.pieces[t_b].quantity * pre.n_ub_eff)
+        .max(1) as f32;
+
+    #[derive(Clone)]
+    struct CrossHit {
+        th0: f32,
+        th1: f32,
+        dx: f32,
+        dy: f32,
+        vx: f32,
+        vy: f32,
+        tile_fill: f32,
+        sheet_fill: f32,
+    }
+
+    let eval_cross = |prob: &mut SPProblem,
+                      s0: &mut SPolygon,
+                      s1: &mut SPolygon,
+                      th0: f32,
+                      th1: f32,
+                      dy_fracs: &[f32]|
+     -> Vec<CrossHit> {
+        let rb0 = rotated_bbox_fast(shape_a.as_ref(), th0);
+        let rb1 = rotated_bbox_fast(shape_b.as_ref(), th1);
+        let w0 = rb0.width().max(1.0);
+        let h0 = rb0.height().max(1.0);
+        let w1 = rb1.width().max(1.0);
+        let c0x = 0.5 * (rb0.x_min + rb0.x_max);
+        let c0y = 0.5 * (rb0.y_min + rb0.y_max);
+        let c1x = 0.5 * (rb1.x_min + rb1.x_max);
+        let c1y = 0.5 * (rb1.y_min + rb1.y_max);
+
+        let tx0 = margin - c0x;
+        let ty0 = margin - c0y;
+        let dt0 = DTransformation::new(th0, (tx0, ty0));
+        let pk0 = prob.place_item(SPPlacement {
+            item_idx: t_a,
+            d_transf: dt0,
+        });
+
+        let mut hits = Vec::with_capacity(dy_fracs.len());
+        for &df in dy_fracs {
+            let dy_box = df * h0;
+            let ty1 = margin + dy_box - c1y;
+            let cde0 = prob.layout().cde();
+            let mut single_free = |dx_b: f32| -> bool {
+                let tx = margin + dx_b - c1x;
+                let tr = DTransformation::new(th1, (tx, ty1)).compose();
+                if cde0.detect_surrogate_collision(shape_b.surrogate(), &tr, &NoFilter) {
+                    return false;
+                }
+                s1.transform_from(shape_b.as_ref(), &tr);
+                !cde0.detect_poly_collision(s1, &NoFilter)
+            };
+            let dx_lo = 0.0_f32;
+            let dx_hi = 0.5 * (w0 + w1) + 2.0;
+            let n_scan = 10usize;
+            let mut first_free: Option<(f32, f32)> = None;
+            let mut prev = dx_lo;
+            for si in 0..=n_scan {
+                let xp = dx_lo + (si as f32 / n_scan as f32) * (dx_hi - dx_lo);
+                if single_free(xp) {
+                    first_free = Some((prev, xp));
+                    break;
+                }
+                prev = xp;
+            }
+            let Some((mut lo, mut hi)) = first_free else {
+                continue;
+            };
+            if hi > lo + 1e-3 {
+                for _ in 0..8 {
+                    let mid = 0.5 * (lo + hi);
+                    if single_free(mid) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+            }
+            let tx1 = margin + hi - c1x;
+            let dt1 = DTransformation::new(th1, (tx1, ty1));
+
+            let x_min = (tx0 + rb0.x_min).min(tx1 + rb1.x_min);
+            let x_max = (tx0 + rb0.x_max).max(tx1 + rb1.x_max);
+            let y_min = (ty0 + rb0.y_min).min(ty1 + rb1.y_min);
+            let y_max = (ty0 + rb0.y_max).max(ty1 + rb1.y_max);
+            let pw = (x_max - x_min).max(1.0);
+            let ph = (y_max - y_min).max(1.0);
+            if pw + 2.0 * EPS_IN > w_jagua && ph + 2.0 * EPS_IN > w_jagua {
+                continue;
+            }
+
+            let pk1 = prob.place_item(SPPlacement {
+                item_idx: t_b,
+                d_transf: dt1,
+            });
+            let cde = prob.layout().cde();
+            let mut pair_free = |sx: f32, sy: f32| -> bool {
+                let tr0 = DTransformation::new(th0, (tx0 + sx, ty0 + sy)).compose();
+                let tr1 = DTransformation::new(th1, (tx1 + sx, ty1 + sy)).compose();
+                if cde.detect_surrogate_collision(shape_a.surrogate(), &tr0, &NoFilter)
+                    || cde.detect_surrogate_collision(shape_b.surrogate(), &tr1, &NoFilter)
+                {
+                    return false;
+                }
+                s0.transform_from(shape_a.as_ref(), &tr0);
+                if cde.detect_poly_collision(s0, &NoFilter) {
+                    return false;
+                }
+                s1.transform_from(shape_b.as_ref(), &tr1);
+                !cde.detect_poly_collision(s1, &NoFilter)
+            };
+
+            let xs = (0.25 * w0.min(w1)).max(0.20 * pw);
+            let xe = pw + 0.5;
+            let mut xlo = xs;
+            let mut xhi = xe;
+            if pair_free(xe, 0.0) {
+                let mut prev = xs;
+                for si in 0..=12 {
+                    let xp = xs + (si as f32 / 12.0) * (xe - xs);
+                    if pair_free(xp, 0.0) {
+                        xlo = prev;
+                        xhi = xp;
+                        break;
+                    }
+                    prev = xp;
+                }
+                for _ in 0..7 {
+                    let mid = 0.5 * (xlo + xhi);
+                    if pair_free(mid, 0.0) {
+                        xhi = mid;
+                    } else {
+                        xlo = mid;
+                    }
+                }
+            }
+            let vx = xhi.min(pw).max(1.0);
+            let n_nbr = ((pw / vx).ceil() as i32).clamp(1, 8);
+            let mut row_free = |sy: f32| -> bool {
+                for k in -n_nbr..=n_nbr {
+                    if !pair_free((k as f32) * vx, sy) {
+                        return false;
+                    }
+                }
+                true
+            };
+            let ys = 0.30 * ph;
+            let ye = ph + 0.5;
+            let mut ylo = ys;
+            let mut yhi = ye;
+            if row_free(ye) {
+                let mut prev = ys;
+                for si in 0..=12 {
+                    let yp = ys + (si as f32 / 12.0) * (ye - ys);
+                    if row_free(yp) {
+                        ylo = prev;
+                        yhi = yp;
+                        break;
+                    }
+                    prev = yp;
+                }
+                for _ in 0..7 {
+                    let mid = 0.5 * (ylo + yhi);
+                    if row_free(mid) {
+                        yhi = mid;
+                    } else {
+                        ylo = mid;
+                    }
+                }
+            }
+            let vy = yhi.min(ph).max(1.0);
+            prob.remove_item(pk1);
+
+            if pw > vx * 1.45 || ph > vy * 1.45 {
+                continue;
+            }
+            let finite_block_fill = |bw: f32, bh: f32, px: f32, py: f32| -> f32 {
+                if bh + 2.0 * EPS_IN > w_jagua {
+                    return 0.0;
+                }
+                let max_r = (((w_jagua - 2.0 - bh).max(0.0) / py).floor() as usize + 1)
+                    .clamp(1, m_pairs as usize);
+                let mut best_bf = 0.0_f32;
+                for r in 1..=max_r {
+                    let rf = r as f32;
+                    let cf = (m_pairs / rf).ceil();
+                    let block_h = bh + (rf - 1.0) * py;
+                    let block_w = bw + (cf - 1.0) * px;
+                    let bf = (m_pairs * area2) / (block_w * block_h).max(1.0);
+                    if bf > best_bf {
+                        best_bf = bf;
+                    }
+                }
+                best_bf.min(1.0)
+            };
+            let tile_fill = finite_block_fill(pw, ph, vx, vy)
+                .max(finite_block_fill(ph, pw, vy, vx))
+                .min((area2 / (vx * vy)).min(1.0));
+            let sf0 = if ph + 2.0 * EPS_IN <= w_jagua {
+                let avail = (w_jagua - 2.0 - ph).max(0.0);
+                let nr = (avail / vy).floor() + 1.0;
+                let cols = (m_pairs / nr.max(1.0)).ceil();
+                let block_w = pw + (cols - 1.0) * vx;
+                (m_pairs * area2) / (block_w * w_jagua).max(1.0)
+            } else {
+                0.0
+            };
+            let sf90 = if pw + 2.0 * EPS_IN <= w_jagua {
+                let avail = (w_jagua - 2.0 - pw).max(0.0);
+                let nr = (avail / vx).floor() + 1.0;
+                let cols = (m_pairs / nr.max(1.0)).ceil();
+                let block_w = ph + (cols - 1.0) * vy;
+                (m_pairs * area2) / (block_w * w_jagua).max(1.0)
+            } else {
+                0.0
+            };
+            let sheet_fill = sf0.max(sf90).min(1.0);
+            hits.push(CrossHit {
+                th0,
+                th1,
+                dx: tx1 - tx0,
+                dy: ty1 - ty0,
+                vx,
+                vy,
+                tile_fill,
+                sheet_fill,
+            });
+        }
+        prob.remove_item(pk0);
+        hits
+    };
+
+    let mb_a = (pre.pieces[t_a].min_rect_angle as f32).rem_euclid(TWO_PI);
+    let mb_b = (pre.pieces[t_b].min_rect_angle as f32).rem_euclid(TWO_PI);
+    let mut th0_list: Vec<f32> = (0..12).map(|k| (k as f32) * (PI / 12.0)).collect();
+    th0_list.push(mb_a);
+    th0_list.push((mb_a + FRAC_PI_2).rem_euclid(TWO_PI));
+
+    let coarse_dy = [-0.60_f32, -0.40, -0.20, 0.0, 0.20, 0.40, 0.60];
+    let mut best_by_tile: Vec<CrossHit> = Vec::new();
+    let mut best_by_sheet: Vec<CrossHit> = Vec::new();
+
+    for th0 in th0_list {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let raw_th1 = [
+            th0,
+            th0 + PI,
+            -th0,
+            PI - th0,
+            mb_b + (th0 - mb_a),
+            mb_b + (th0 - mb_a) + PI,
+            mb_b - (th0 - mb_a),
+            mb_b - (th0 - mb_a) + PI,
+        ];
+        let mut th1_cands: Vec<f32> = Vec::with_capacity(8);
+        for r in raw_th1 {
+            let c = r.rem_euclid(TWO_PI);
+            if !th1_cands.iter().any(|&e| {
+                let d = (e - c).abs();
+                d.min(TWO_PI - d) < 0.04
+            }) {
+                th1_cands.push(c);
+            }
+        }
+        for th1 in th1_cands {
+            if Instant::now() >= deadline {
+                break;
+            }
+            for h in eval_cross(&mut prob, &mut s0, &mut s1, th0, th1, &coarse_dy) {
+                best_by_tile.push(h.clone());
+                best_by_sheet.push(h);
+            }
+        }
+    }
+    best_by_tile.sort_by(|a, b| b.tile_fill.total_cmp(&a.tile_fill));
+    best_by_sheet.sort_by(|a, b| b.sheet_fill.total_cmp(&a.sheet_fill));
+
+    // Fine refinement around top-1 sheet + top-1 tile seed.
+    let mut refine_seeds: Vec<CrossHit> = Vec::new();
+    for h in best_by_sheet.iter().take(1).chain(best_by_tile.iter().take(1)) {
+        if !refine_seeds
+            .iter()
+            .any(|s| (s.th0 - h.th0).abs() < 0.04 && (s.th1 - h.th1).abs() < 0.04 && (s.dy - h.dy).abs() < 10.0)
+        {
+            refine_seeds.push(h.clone());
+        }
+    }
+    let mut refined: Vec<CrossHit> = Vec::new();
+    for seed in refine_seeds {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let rb0 = rotated_bbox_fast(shape_a.as_ref(), seed.th0);
+        let rb1 = rotated_bbox_fast(shape_b.as_ref(), seed.th1);
+        let h0 = rb0.height().max(1.0);
+        let c0y = 0.5 * (rb0.y_min + rb0.y_max);
+        let c1y = 0.5 * (rb1.y_min + rb1.y_max);
+        let base_df = (seed.dy + c1y - c0y) / h0;
+        let fine_dy = [
+            base_df - 0.05,
+            base_df - 0.025,
+            base_df,
+            base_df + 0.025,
+            base_df + 0.05,
+        ];
+        for d0 in [-2.0_f32, -1.0, 0.0, 1.0, 2.0] {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let th0 = (seed.th0 + d0.to_radians()).rem_euclid(TWO_PI);
+            for d1 in [-1.5_f32, 0.0, 1.5] {
+                let th1 = (seed.th1 + d1.to_radians()).rem_euclid(TWO_PI);
+                refined.extend(eval_cross(&mut prob, &mut s0, &mut s1, th0, th1, &fine_dy));
+            }
+        }
+    }
+    refined.extend(best_by_sheet.into_iter().take(3));
+    refined.extend(best_by_tile.into_iter().take(3));
+
+    let mut winners: Vec<CrossHit> = Vec::new();
+    if let Some(best_s) = refined
+        .iter()
+        .max_by(|a, b| a.sheet_fill.total_cmp(&b.sheet_fill).then_with(|| a.tile_fill.total_cmp(&b.tile_fill)))
+    {
+        winners.push(best_s.clone());
+    }
+    if let Some(best_t) = refined
+        .iter()
+        .max_by(|a, b| a.tile_fill.total_cmp(&b.tile_fill).then_with(|| a.sheet_fill.total_cmp(&b.sheet_fill)))
+    {
+        let dup = winners.iter().any(|w| {
+            (w.th0 - best_t.th0).abs() < 0.08
+                && (w.th1 - best_t.th1).abs() < 0.08
+                && (w.vx - best_t.vx).abs() < 12.0
+                && (w.vy - best_t.vy).abs() < 12.0
+        });
+        if !dup {
+            winners.push(best_t.clone());
+        }
+    }
+
+    let n_types = pre.pieces.len();
+    let mut out = Vec::new();
+    for w in winners {
+        let gain = w.tile_fill - weighted_single_fill;
+        if !(w.tile_fill >= 0.74 && gain >= 0.025) {
+            continue;
+        }
+        let rb0 = rotated_bbox_fast(shape_a.as_ref(), w.th0);
+        let rb1 = rotated_bbox_fast(shape_b.as_ref(), w.th1);
+        let x_min = rb0.x_min.min(w.dx + rb1.x_min);
+        let x_max = rb0.x_max.max(w.dx + rb1.x_max);
+        let y_min = rb0.y_min.min(w.dy + rb1.y_min);
+        let y_max = rb0.y_max.max(w.dy + rb1.y_max);
+        let cx = 0.5 * (x_min + x_max);
+        let cy = 0.5 * (y_min + y_max);
+        let local_bbox = Rect {
+            x_min: x_min - cx,
+            y_min: y_min - cy,
+            x_max: x_max - cx,
+            y_max: y_max - cy,
+        };
+        let mut type_counts = vec![0usize; n_types];
+        type_counts[t_a] = 1;
+        type_counts[t_b] = 1;
+        out.push(ClusterTemplate {
+            id: 0,
+            members: vec![
+                ClusterMemberSpec {
+                    type_idx: t_a,
+                    rel_dt: DTransformation::new(w.th0, (-cx, -cy)),
+                },
+                ClusterMemberSpec {
+                    type_idx: t_b,
+                    rel_dt: DTransformation::new(w.th1, (w.dx - cx, w.dy - cy)),
+                },
+            ],
+            type_counts,
+            local_bbox,
+            tile_vx: w.vx,
+            tile_vy: w.vy,
+            total_area: area2,
+            box_fill: w.tile_fill,
+            gain_over_single: gain,
+            is_homogeneous: true,
+        });
+    }
+    Ok(out)
+}
+
 fn generate_cluster_candidates(
     pre: &PreprocessedProblem,
     base_items: &[Arc<Item>],
@@ -719,7 +1187,7 @@ fn generate_cluster_candidates(
             let p = &pre.pieces[t];
             let demand = p.quantity * pre.n_ub_eff;
             let share = (p.area * p.quantity as f64) / pre.a_set.max(1.0);
-            !is_circle[t] && demand >= 6 && share >= 0.10
+            !is_circle[t] && demand >= 4 && share >= 0.04
         })
         .collect();
     dom_types.sort_by(|&a, &b| {
@@ -727,7 +1195,7 @@ fn generate_cluster_candidates(
         let sb = pre.pieces[b].area * pre.pieces[b].quantity as f64;
         sb.total_cmp(&sa)
     });
-    dom_types.truncate(4);
+    dom_types.truncate(8);
 
     for (dom_rank, &t) in dom_types.iter().enumerate() {
         let demand = pre.pieces[t].quantity * pre.n_ub_eff;
@@ -1385,15 +1853,24 @@ pub fn coarsen_clusters(
         return Ok(Vec::new());
     }
     let (cands, single_fill) = generate_cluster_candidates(pre, base_items);
+    let max_piece_area = pre
+        .pieces
+        .iter()
+        .map(|p| p.area)
+        .fold(0.0_f64, f64::max);
     let mut dom_tiling_types: Vec<usize> = (0..pre.pieces.len())
         .filter(|&t| {
             let p = &pre.pieces[t];
             let demand = p.quantity * pre.n_ub_eff;
             let share = (p.area * p.quantity as f64) / pre.a_set.max(1.0);
+            // Only pair non-rectangular large irregular pieces! Keep near-rectangular belts & tiny pieces
+            // as free singletons so they pour cleanly into leftover voids.
             !matches!(p.shape, PieceShape::Circle { .. })
-                && base_items[t].shape_cd().vertices().len() <= 90
-                && demand >= 6
-                && share >= 0.05
+                && single_fill[t] < 0.85
+                && p.area >= 0.12 * max_piece_area
+                && base_items[t].shape_cd().vertices().len() <= 100
+                && demand >= 4
+                && share >= 0.018
         })
         .collect();
     dom_tiling_types.sort_by(|&a, &b| {
@@ -1401,7 +1878,33 @@ pub fn coarsen_clusters(
         let sb = pre.pieces[b].area * pre.pieces[b].quantity as f64;
         sb.total_cmp(&sa)
     });
-    dom_tiling_types.truncate(4);
+    dom_tiling_types.truncate(10);
+
+    // Discover cross-type mirror / complementary pairs `(t_a, t_b)` (critical when flipping is forbidden).
+    let mut cross_pair_scored: Vec<(bool, f64, usize, usize)> = Vec::new();
+    for i in 0..dom_tiling_types.len() {
+        for j in (i + 1)..dom_tiling_types.len() {
+            let t_a = dom_tiling_types[i];
+            let t_b = dom_tiling_types[j];
+            let pa = &pre.pieces[t_a];
+            let pb = &pre.pieces[t_b];
+            let area_ratio = pa.area.min(pb.area) / pa.area.max(pb.area).max(1.0);
+            if area_ratio < 0.60 {
+                continue;
+            }
+            let perim_ratio = pa.perimeter.min(pb.perimeter) / pa.perimeter.max(pb.perimeter).max(1.0);
+            let is_near_mirror = area_ratio >= 0.92 && perim_ratio >= 0.92;
+            let combined_demand_area =
+                (pa.quantity.min(pb.quantity) as f64) * (pa.area + pb.area);
+            cross_pair_scored.push((is_near_mirror, combined_demand_area, t_a, t_b));
+        }
+    }
+    cross_pair_scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
+    let cross_pair_cands: Vec<(usize, usize)> = cross_pair_scored
+        .into_iter()
+        .take(6)
+        .map(|(_, _, a, b)| (a, b))
+        .collect();
 
     if cands.is_empty() && dom_tiling_types.is_empty() {
         return Ok(Vec::new());
@@ -1418,7 +1921,7 @@ pub fn coarsen_clusters(
         Duration::from_millis(3500).min(budget)
     };
     let global_deadline = Instant::now() + hard_cap;
-    let total_jobs = cands.len() + dom_tiling_types.len();
+    let total_jobs = cands.len() + dom_tiling_types.len() + cross_pair_cands.len();
     let n_workers = threads.clamp(1, total_jobs.max(1));
     let waves = cands.len().max(1).div_ceil(n_workers).max(1) as u64;
     let per_cand_ms: u64 = if max_verts > 80 {
@@ -1430,50 +1933,75 @@ pub fn coarsen_clusters(
         .num_threads(n_workers)
         .build()?;
 
-    let (tiling_raw, raw): (Vec<Result<Vec<ClusterTemplate>>>, Vec<Result<Option<ClusterTemplate>>>) =
-        pool.install(|| {
-            rayon::join(
-                || {
-                    dom_tiling_types
-                        .par_iter()
-                        .map(|&t| {
-                            discover_tiling_pairs_for_type(
-                                pre,
-                                base_items,
-                                t,
-                                single_fill[t],
-                                global_deadline,
-                            )
-                        })
-                        .collect()
-                },
-                || {
-                    cands
-                        .par_iter()
-                        .enumerate()
-                        .map(|(idx, spec)| {
-                            let c_deadline = (Instant::now() + Duration::from_millis(per_cand_ms))
-                                .min(global_deadline);
-                            let c_seed = seed.wrapping_add(
-                                ((idx + 1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                            );
-                            optimize_cluster_template(
-                                pre,
-                                base_items,
-                                cache,
-                                &single_fill,
-                                spec,
-                                c_seed,
-                                c_deadline,
-                            )
-                        })
-                        .collect()
-                },
-            )
-        });
+    let ((tiling_raw, cross_raw), raw): (
+        (Vec<Result<Vec<ClusterTemplate>>>, Vec<Result<Vec<ClusterTemplate>>>),
+        Vec<Result<Option<ClusterTemplate>>>,
+    ) = pool.install(|| {
+        rayon::join(
+            || {
+                rayon::join(
+                    || {
+                        dom_tiling_types
+                            .par_iter()
+                            .map(|&t| {
+                                discover_tiling_pairs_for_type(
+                                    pre,
+                                    base_items,
+                                    t,
+                                    single_fill[t],
+                                    global_deadline,
+                                )
+                            })
+                            .collect()
+                    },
+                    || {
+                        cross_pair_cands
+                            .par_iter()
+                            .map(|&(t_a, t_b)| {
+                                discover_cross_tiling_pairs(
+                                    pre,
+                                    base_items,
+                                    t_a,
+                                    t_b,
+                                    single_fill[t_a],
+                                    single_fill[t_b],
+                                    global_deadline,
+                                )
+                            })
+                            .collect()
+                    },
+                )
+            },
+            || {
+                cands
+                    .par_iter()
+                    .enumerate()
+                    .map(|(idx, spec)| {
+                        let c_deadline = (Instant::now() + Duration::from_millis(per_cand_ms))
+                            .min(global_deadline);
+                        let c_seed = seed.wrapping_add(
+                            ((idx + 1) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                        );
+                        optimize_cluster_template(
+                            pre,
+                            base_items,
+                            cache,
+                            &single_fill,
+                            spec,
+                            c_seed,
+                            c_deadline,
+                        )
+                    })
+                    .collect()
+            },
+        )
+    });
 
     let mut templates: Vec<ClusterTemplate> = Vec::new();
     for r in tiling_raw {
+        templates.extend(r?);
+    }
+    for r in cross_raw {
         templates.extend(r?);
     }
     for r in raw {
@@ -1486,19 +2014,32 @@ pub fn coarsen_clusters(
     let tpl_sheet_eff = |t: &ClusterTemplate| -> f32 {
         let pw = t.local_bbox.width().max(1.0);
         let ph = t.local_bbox.height().max(1.0);
+        let m_copies = t
+            .type_counts
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c > 0)
+            .map(|(ti, &c)| (pre.pieces[ti].quantity * pre.n_ub_eff) / c)
+            .min()
+            .unwrap_or(0)
+            .max(1) as f32;
         let sf0 = if ph + 2.0 * EPS_IN <= w_jagua {
             let nr = ((w_jagua - 2.0 - ph).max(0.0) / t.tile_vy.max(1.0)).floor() + 1.0;
-            (nr * t.total_area) / (t.tile_vx.max(1.0) * w_jagua)
+            let cols = (m_copies / nr.max(1.0)).ceil();
+            let block_w = pw + (cols - 1.0) * t.tile_vx.max(1.0);
+            (m_copies * t.total_area) / (block_w * w_jagua).max(1.0)
         } else {
             0.0
         };
         let sf90 = if pw + 2.0 * EPS_IN <= w_jagua {
             let nr = ((w_jagua - 2.0 - pw).max(0.0) / t.tile_vx.max(1.0)).floor() + 1.0;
-            (nr * t.total_area) / (t.tile_vy.max(1.0) * w_jagua)
+            let cols = (m_copies / nr.max(1.0)).ceil();
+            let block_w = ph + (cols - 1.0) * t.tile_vy.max(1.0);
+            (m_copies * t.total_area) / (block_w * w_jagua).max(1.0)
         } else {
             0.0
         };
-        sf0.max(sf90)
+        sf0.max(sf90).min(1.0)
     };
     let tpl_rank = |t: &ClusterTemplate| -> f32 {
         let se = tpl_sheet_eff(t);
@@ -1562,19 +2103,32 @@ fn decompose_sets_to_clusters(
         let t = &templates[i];
         let pw = t.local_bbox.width().max(1.0);
         let ph = t.local_bbox.height().max(1.0);
+        let m_copies = t
+            .type_counts
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c > 0)
+            .map(|(ti, &c)| rem[ti] / c)
+            .min()
+            .unwrap_or(0)
+            .max(1) as f32;
         let sf0 = if ph + 2.0 * EPS_IN <= w_jagua {
             let nr = ((w_jagua - 2.0 - ph).max(0.0) / t.tile_vy.max(1.0)).floor() + 1.0;
-            (nr * t.total_area) / (t.tile_vx.max(1.0) * w_jagua)
+            let cols = (m_copies / nr.max(1.0)).ceil();
+            let block_w = pw + (cols - 1.0) * t.tile_vx.max(1.0);
+            (m_copies * t.total_area) / (block_w * w_jagua).max(1.0)
         } else {
             0.0
         };
         let sf90 = if pw + 2.0 * EPS_IN <= w_jagua {
             let nr = ((w_jagua - 2.0 - pw).max(0.0) / t.tile_vx.max(1.0)).floor() + 1.0;
-            (nr * t.total_area) / (t.tile_vy.max(1.0) * w_jagua)
+            let cols = (m_copies / nr.max(1.0)).ceil();
+            let block_w = ph + (cols - 1.0) * t.tile_vy.max(1.0);
+            (m_copies * t.total_area) / (block_w * w_jagua).max(1.0)
         } else {
             0.0
         };
-        let se = sf0.max(sf90);
+        let se = sf0.max(sf90).min(1.0);
         match mode {
             DecompMode::BestScore => (0.60 * se + 0.40 * t.box_fill) * (1.0 + 0.3 * t.gain_over_single.max(0.0)),
             DecompMode::HomogeneousFirst => t.box_fill * (1.0 + 0.3 * t.gain_over_single.max(0.0)),
@@ -1736,7 +2290,7 @@ pub fn construct_cluster_blf(
         1 => DecompMode::HomogeneousFirst,
         _ => DecompMode::HeterogeneousFirst,
     };
-    let chosen = decompose_sets_to_clusters(pre, templates, n_sets, mode);
+    let mut chosen = decompose_sets_to_clusters(pre, templates, n_sets, mode);
     if chosen.is_empty() {
         return Ok(None);
     }
@@ -1747,6 +2301,23 @@ pub fn construct_cluster_blf(
     let cde_cfg = default_cde_config();
     let inst = pre.build_jagua_instance_from_items(base_items, n_sets, l_cap, cde_cfg)?;
     let mut prob = SPProblem::new(inst)?;
+
+    // Modes 3 & 4: Horizontal-lane (bottom-up along Y, filling each band left-to-right up to l_target)
+    // eliminates both `W mod pitch_y` ceiling waste across blocks and `cnt mod n_rows` partial-column walls.
+    if mode_idx >= 3 {
+        return construct_cluster_horizontal_lanes(
+            pre,
+            &mut prob,
+            base_items,
+            templates,
+            singleton_cache,
+            &chosen,
+            n_sets,
+            max_allowed_width,
+            mode_idx,
+            deadline,
+        );
+    }
 
     let views_by_tpl: Vec<Vec<RotatedClusterView>> = templates
         .iter()
@@ -1774,6 +2345,49 @@ pub fn construct_cluster_blf(
         })
         .collect();
 
+    // Mode 0 defragmentation: place FULL columns of every homogeneous template first,
+    // then place all partial-column remainders together so they fill ceiling voids & share one tail column!
+    let mut placement_plan: Vec<(usize, bool)> = Vec::with_capacity(chosen.len());
+    if mode_idx % 3 == 0 {
+        let mut counts = vec![0usize; templates.len()];
+        let mut order_seen: Vec<usize> = Vec::new();
+        for &t in &chosen {
+            if counts[t] == 0 {
+                order_seen.push(t);
+            }
+            counts[t] += 1;
+        }
+        let mut remainders: Vec<usize> = Vec::new();
+        for t in order_seen {
+            let cnt = counts[t];
+            let n_rows = if templates[t].is_homogeneous && !views_by_tpl[t].is_empty() {
+                let v = &views_by_tpl[t][0];
+                let h = v.rot_bbox.height();
+                let py = v.pitch_y.max(1.0);
+                let avail = (w_jagua - 2.0 * EPS_IN - h).max(0.0);
+                ((avail / (py + 0.08)).floor() as usize + 1).clamp(1, 20)
+            } else {
+                1
+            };
+            let full = (cnt / n_rows) * n_rows;
+            let rem = cnt - full;
+            for _ in 0..full {
+                placement_plan.push((t, false));
+            }
+            for _ in 0..rem {
+                remainders.push(t);
+            }
+        }
+        for t in remainders {
+            placement_plan.push((t, true));
+        }
+    } else {
+        for &t in &chosen {
+            placement_plan.push((t, false));
+        }
+    }
+    let _ = &mut chosen;
+
     let mut scratch: Vec<SPolygon> = base_items
         .iter()
         .map(|it| it.shape_cd().as_ref().clone())
@@ -1792,14 +2406,30 @@ pub fn construct_cluster_blf(
         .map(|vs| vec![None; vs.len()])
         .collect();
     let mut rem_by_tpl = vec![0usize; templates.len()];
-    for &t in &chosen {
-        rem_by_tpl[t] += 1;
+    for &(t, is_rem) in &placement_plan {
+        if !is_rem {
+            rem_by_tpl[t] += 1;
+        }
     }
-    let mut placed_clusters: Vec<PlacedCluster> = Vec::with_capacity(chosen.len());
+    let mut placed_clusters: Vec<PlacedCluster> = Vec::with_capacity(placement_plan.len());
+    let mut entered_rem_phase = false;
 
-    for &tpl_idx in &chosen {
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+    for &(tpl_idx, is_rem) in &placement_plan {
+        if should_abort(deadline) {
             return Ok(None);
+        }
+        if is_rem && !entered_rem_phase {
+            entered_rem_phase = true;
+            // Reset cursors to x=0 so remainder clusters can drop into ceiling strips above earlier blocks!
+            for curs in &mut col_cursor {
+                curs.fill(0);
+            }
+            for lx in &mut last_x_by_tpl {
+                lx.fill(None);
+            }
+            for cx in &mut col_x_by_tpl {
+                cx.fill(None);
+            }
         }
         let views = &views_by_tpl[tpl_idx];
         if views.is_empty() {
@@ -1829,7 +2459,7 @@ pub fn construct_cluster_blf(
                 let mut col = col_cursor[tpl_idx][vi];
                 // For homogeneous templates in Modes 0/1, lock strictly to exact interlocking row lanes
                 // `ty_min + r * (pitch_y + 0.08)` so off-grid waist pockets never shatter subsequent columns.
-                let lock_rows = templates[tpl_idx].is_homogeneous && mode_idx % 3 != 2;
+                let lock_rows = !is_rem && templates[tpl_idx].is_homogeneous && mode_idx % 3 != 2;
                 let mut y_grid: Vec<f32> = Vec::with_capacity(40);
                 let py = view.pitch_y.max(1.0);
                 let n_rows = (((ty_max - ty_min) / py).floor() as usize + 1).clamp(1, 20);
@@ -1903,7 +2533,7 @@ pub fn construct_cluster_blf(
                         if bracket.is_none() {
                             let mut c_col = col;
                             while c_col < 10000 {
-                                if c_col.is_multiple_of(8) && deadline.is_some_and(|d| Instant::now() >= d) {
+                                if c_col.is_multiple_of(8) && should_abort(deadline) {
                                     return Ok(None);
                                 }
                                 let tx_col = tx_min + (c_col as f32) * dx;
@@ -1993,7 +2623,7 @@ pub fn construct_cluster_blf(
 
                 let mut y_hits = Vec::new();
                 while !clean_col_found {
-                    if col.is_multiple_of(8) && deadline.is_some_and(|d| Instant::now() >= d) {
+                    if col.is_multiple_of(8) && should_abort(deadline) {
                         return Ok(None);
                     }
                     let tx_col = tx_min + (col as f32) * dx;
@@ -2137,6 +2767,334 @@ pub fn construct_cluster_blf(
         }
     }
 
+    if max_allowed_width.is_some_and(|cap| w > cap) {
+        return Ok(None);
+    }
+    Ok(Some((sol, w, placed_clusters)))
+}
+
+/// Horizontal-lane (bottom-up Y-band) cluster packer: packs each template horizontally along `[0, l_target]`
+/// row-by-row from `y=0` to `y=W`, allowing later templates to pack directly into the open tail of partial rows
+/// and stack cleanly without per-template `W mod pitch_y` ceiling loss.
+#[allow(clippy::too_many_arguments)]
+fn construct_cluster_horizontal_lanes(
+    pre: &PreprocessedProblem,
+    prob: &mut SPProblem,
+    base_items: &[Arc<Item>],
+    templates: &[ClusterTemplate],
+    singleton_cache: &PieceOrientCache,
+    chosen: &[usize],
+    n_sets: usize,
+    max_allowed_width: Option<f32>,
+    mode_idx: usize,
+    deadline: Option<Instant>,
+) -> Result<Option<(SPSolution, f32, Vec<PlacedCluster>)>> {
+    let w_jagua = pre.w_jagua_case_a();
+    let l_target = pre.l_target_case_a();
+    let mut l_cap = prob.strip_width();
+
+    // Group copies by template index and order by total area share descending.
+    let mut counts = vec![0usize; templates.len()];
+    for &t in chosen {
+        counts[t] += 1;
+    }
+    let mut groups: Vec<(usize, usize)> = (0..templates.len())
+        .filter(|&t| counts[t] > 0)
+        .map(|t| (t, counts[t]))
+        .collect();
+    groups.sort_by(|&(a, ca), &(b, cb)| {
+        let sa = templates[a].total_area * (ca as f32);
+        let sb = templates[b].total_area * (cb as f32);
+        sb.total_cmp(&sa)
+    });
+
+    // Pick best horizontal-lane orientation per template:
+    // mode 3: narrowest pitch_y (packs like thin horizontal bands with minimal W waste);
+    // mode 4: minimize fractional lane waste along l_target (best fit into 6000mm rows).
+    let chosen_views: Vec<Vec<RotatedClusterView>> = templates
+        .iter()
+        .enumerate()
+        .map(|(t, tpl)| {
+            let mut vs = build_cluster_views(tpl, base_items, w_jagua);
+            let cnt = counts[t].max(1) as f32;
+            if vs.len() > 1 {
+                if mode_idx == 3 {
+                    vs.sort_by(|a, b| {
+                        a.pitch_y
+                            .total_cmp(&b.pitch_y)
+                            .then_with(|| (a.pitch_x * a.pitch_y).total_cmp(&(b.pitch_x * b.pitch_y)))
+                    });
+                } else {
+                    let lane_waste = |v: &RotatedClusterView| -> f32 {
+                        let bw = v.rot_bbox.width();
+                        let per_lane = if l_target > bw + 1.0 {
+                            ((l_target - bw) / v.pitch_x.max(1.0)).floor() + 1.0
+                        } else {
+                            1.0
+                        };
+                        let lanes = (cnt / per_lane.max(1.0)).ceil();
+                        let used_area = lanes * v.pitch_y * l_target;
+                        let ideal = cnt * v.pitch_x * v.pitch_y;
+                        (used_area - ideal) + 0.15 * v.rot_bbox.height() * l_target
+                    };
+                    vs.sort_by(|a, b| lane_waste(a).total_cmp(&lane_waste(b)));
+                }
+                // Keep primary view + orthogonal alternate (for tail/overflow flexibility).
+                let best_phi = vs[0].phi;
+                let mut picked = vec![vs[0].clone()];
+                if let Some(alt) = vs.iter().find(|v| ((v.phi - best_phi).abs() - FRAC_PI_2).abs() < 0.2) {
+                    picked.push(alt.clone());
+                }
+                vs = picked;
+            }
+            vs
+        })
+        .collect();
+
+    let mut scratch: Vec<SPolygon> = base_items
+        .iter()
+        .map(|it| it.shape_cd().as_ref().clone())
+        .collect();
+    let mut placed_clusters: Vec<PlacedCluster> = Vec::with_capacity(chosen.len());
+
+    // Place each template group horizontally row-by-row inside `[0, l_target] x [0, w_jagua]`.
+    // Track last `(cx, cy)` per template to fast-step along the same horizontal row in O(1) probes.
+    for &(tpl_idx, cnt) in &groups {
+        let views = &chosen_views[tpl_idx];
+        if views.is_empty() {
+            continue;
+        }
+        let mut cur_row_pose: Option<(usize, f32, f32)> = None; // (vi, last_cx, row_cy)
+
+        for _copy_i in 0..cnt {
+            if should_abort(deadline) {
+                return Ok(None);
+            }
+            let mut chosen_pose: Option<(usize, f32, f32)> = None;
+            let cde = prob.layout().cde();
+
+            // 1. Fast horizontal pitch step along the active row inside l_target.
+            if let Some((vi, lx, ly)) = cur_row_pose {
+                let view = &views[vi];
+                if let Some(bounds) = translation_bounds(view.rot_bbox, l_target, w_jagua) {
+                    let (tx_min, tx_max, ty_min, ty_max) = bounds;
+                    let nx = lx + view.pitch_x + 0.08;
+                    if nx >= tx_min && nx <= tx_max && ly >= ty_min && ly <= ty_max
+                        && is_cluster_pose_free(cde, view, base_items, &mut scratch, nx, ly)
+                    {
+                        // Bisect left toward lx so interlock teeth touch tightly.
+                        let (mut lo, mut hi) = (lx.max(tx_min), nx);
+                        for _ in 0..8 {
+                            let mid = 0.5 * (lo + hi);
+                            if is_cluster_pose_free(cde, view, base_items, &mut scratch, mid, ly) {
+                                hi = mid;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                        chosen_pose = Some((vi, hi, ly));
+                    } else {
+                        // Try starting the next row directly above at `ly + pitch_y + 0.08` from `tx_min`!
+                        let ny = ly + view.pitch_y + 0.08;
+                        if ny <= ty_max && is_cluster_pose_free(cde, view, base_items, &mut scratch, tx_min, ny) {
+                            // Drop down in Y slightly if possible, then keep flush left.
+                            let (mut ylo, mut yhi) = (ly.max(ty_min), ny);
+                            for _ in 0..7 {
+                                let mid = 0.5 * (ylo + yhi);
+                                if is_cluster_pose_free(cde, view, base_items, &mut scratch, tx_min, mid) {
+                                    yhi = mid;
+                                } else {
+                                    ylo = mid;
+                                }
+                            }
+                            chosen_pose = Some((vi, tx_min, yhi));
+                        }
+                    }
+                }
+            }
+
+            // 2. General bottom-up horizontal-lane scan inside `[0, l_target] x [0, w_jagua]`:
+            // scan Y from bottom to top, and at each Y find the leftmost valid X <= l_target.
+            if chosen_pose.is_none() {
+                let mut best_in_target: Option<(f32, usize, f32, f32)> = None; // (y_score, vi, rx, ry)
+                for (vi, view) in views.iter().enumerate() {
+                    if vi > 0 && best_in_target.is_some() {
+                        break; // prefer primary orientation if it fits inside l_target
+                    }
+                    let Some(bounds) = translation_bounds(view.rot_bbox, l_target, w_jagua) else {
+                        continue;
+                    };
+                    let (tx_min, tx_max, ty_min, ty_max) = bounds;
+                    let dx = (view.pitch_x * 0.25).clamp(16.0, 60.0);
+                    let dy = (view.pitch_y * 0.20).clamp(12.0, 36.0);
+
+                    let mut y = ty_min;
+                    let mut hit = false;
+                    while y <= ty_max + 1e-3 && !hit {
+                        if should_abort(deadline) {
+                            return Ok(None);
+                        }
+                        let y_cl = y.min(ty_max);
+                        let mut x = tx_min;
+                        while x <= tx_max + 1e-3 {
+                            let x_cl = x.min(tx_max);
+                            if is_cluster_pose_free(cde, view, base_items, &mut scratch, x_cl, y_cl) {
+                                // Refine: drop down in Y first, then slide left in X, then drop Y again.
+                                let mut ry = y_cl;
+                                let mut y_step = 0.5 * dy;
+                                for _ in 0..7 {
+                                    let cy = (ry - y_step).max(ty_min);
+                                    if (ry - cy) > 1e-3
+                                        && is_cluster_pose_free(cde, view, base_items, &mut scratch, x_cl, cy)
+                                    {
+                                        ry = cy;
+                                    }
+                                    y_step *= 0.5;
+                                }
+                                let (rx, ry2) = refine_cluster_pose(
+                                    cde,
+                                    view,
+                                    base_items,
+                                    &mut scratch,
+                                    x_cl,
+                                    ry,
+                                    bounds,
+                                    dx,
+                                    dy,
+                                    false,
+                                    false,
+                                );
+                                let y_score = (ry2 + view.rot_bbox.y_min) + 1e-4 * (rx + view.rot_bbox.x_max);
+                                if best_in_target.is_none_or(|(bs, _, _, _)| y_score < bs) {
+                                    best_in_target = Some((y_score, vi, rx, ry2));
+                                }
+                                hit = true;
+                                break;
+                            }
+                            x += dx;
+                        }
+                        y += dy;
+                    }
+                }
+                if let Some((_, vi, rx, ry)) = best_in_target {
+                    chosen_pose = Some((vi, rx, ry));
+                }
+            }
+
+            // 3. Overflow fallback (when `n_sets` slightly exceeds `l_target`): pack left-most BLF in `[0, l_cap]`.
+            if chosen_pose.is_none() {
+                if max_allowed_width.is_some() {
+                    return Ok(None);
+                }
+                for attempt in 0..3 {
+                    let cde2 = prob.layout().cde();
+                    let mut best_ov: Option<(f32, usize, f32, f32)> = None;
+                    for (vi, view) in views.iter().enumerate() {
+                        let Some(bounds) = translation_bounds(view.rot_bbox, l_cap, w_jagua) else {
+                            continue;
+                        };
+                        let (tx_min, tx_max, ty_min, ty_max) = bounds;
+                        let dx = (view.pitch_x * 0.25).clamp(18.0, 65.0);
+                        let dy = (view.pitch_y * 0.25).clamp(14.0, 42.0);
+                        let mut x = (l_target - view.rot_bbox.width()).max(tx_min);
+                        while x <= tx_max + 1e-3 {
+                            if should_abort(deadline) {
+                                return Ok(None);
+                            }
+                            let x_cl = x.min(tx_max);
+                            let mut y = ty_min;
+                            let mut found_col = false;
+                            while y <= ty_max + 1e-3 {
+                                let y_cl = y.min(ty_max);
+                                if is_cluster_pose_free(cde2, view, base_items, &mut scratch, x_cl, y_cl) {
+                                    let (rx, ry) = refine_cluster_pose(
+                                        cde2,
+                                        view,
+                                        base_items,
+                                        &mut scratch,
+                                        x_cl,
+                                        y_cl,
+                                        bounds,
+                                        dx,
+                                        dy,
+                                        false,
+                                        false,
+                                    );
+                                    let sc = rx + view.rot_bbox.x_max + 1e-4 * (ry - ty_min);
+                                    if best_ov.is_none_or(|(bs, _, _, _)| sc < bs) {
+                                        best_ov = Some((sc, vi, rx, ry));
+                                    }
+                                    found_col = true;
+                                    break;
+                                }
+                                y += dy;
+                            }
+                            if found_col {
+                                break;
+                            }
+                            x += dx;
+                        }
+                    }
+                    if let Some((_, vi, rx, ry)) = best_ov {
+                        chosen_pose = Some((vi, rx, ry));
+                        break;
+                    }
+                    if attempt == 2 {
+                        return Ok(None);
+                    }
+                    l_cap = (l_cap * 1.4).max(l_cap + 2000.0);
+                    prob.change_strip_width(l_cap)?;
+                }
+            }
+
+            let Some((vi, cx, cy)) = chosen_pose else {
+                return Ok(None);
+            };
+            cur_row_pose = Some((vi, cx, cy));
+            let view = &views[vi];
+            let mut pks = Vec::with_capacity(view.rot_members.len());
+            for &(t, r_dt) in &view.rot_members {
+                let (rx, ry) = r_dt.translation();
+                let pk = prob.place_item(SPPlacement {
+                    item_idx: t,
+                    d_transf: DTransformation::new(r_dt.rotation(), (rx + cx, ry + cy)),
+                });
+                pks.push(pk);
+            }
+            placed_clusters.push(PlacedCluster {
+                template_idx: tpl_idx,
+                cluster_dt: DTransformation::new(view.phi, (cx, cy)),
+                member_pks: pks,
+            });
+        }
+    }
+
+    let clusters_x_max = prob
+        .layout()
+        .placed_items()
+        .values()
+        .map(|pi| pi.shape().bbox().x_max)
+        .fold(0.0_f32, f32::max);
+
+    let Some((sol, w)) = construct_blf_remaining(
+        pre,
+        prob,
+        singleton_cache,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        deadline,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    if trace_enabled() && max_allowed_width.is_none() {
+        eprintln!(
+            "[CL-HLANE] n={n_sets} mode={mode_idx} n_clusters={} clusters_w={clusters_x_max:.1} final_w={w:.1}",
+            placed_clusters.len()
+        );
+    }
     if max_allowed_width.is_some_and(|cap| w > cap) {
         return Ok(None);
     }
@@ -2383,7 +3341,7 @@ pub fn macro_gls_refine(
         while !solved && no_imprv < 35 && Instant::now() < deadline {
             rng.shuffle(&mut c_order);
             for &ci in &c_order {
-                if Instant::now() >= deadline {
+                if cancelled() || Instant::now() >= deadline {
                     break;
                 }
                 let cl_loss: f32 = clusters[ci]
@@ -2564,9 +3522,18 @@ pub fn build_multilevel_clusters_and_promote(
 
     let l_target = pre.l_target_case_a();
     let has_hetero = templates.iter().any(|t| !t.is_homogeneous);
-    let n_modes = if has_hetero { 3 } else { 2 };
+    // Test defragmented Mode 0 + Horizontal-Lane Mode 4 & 3 + Mode 1 (+ Mode 2 if hetero)!
+    let modes: Vec<usize> = if has_hetero {
+        vec![0, 4, 3, 1, 2]
+    } else {
+        vec![0, 4, 3, 1]
+    };
 
-    // Binary search on n in [best_n_so_far + 1, n_ub_eff] using Cluster BLF.
+    let mode_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.clamp(1, modes.len().max(1)))
+        .build()?;
+
+    // Binary search on n in [best_n_so_far + 1, n_ub_eff] using parallel Cluster BLF + Horizontal Lanes.
     let mut cur_best_n = best_n_so_far;
     let mut promoted_sol: Option<(usize, SolutionOutput, CheckReport)> = None;
     let mut lo = best_n_so_far + 1;
@@ -2574,79 +3541,149 @@ pub fn build_multilevel_clusters_and_promote(
 
     while lo <= hi && Instant::now() < total_deadline {
         let mid = lo + (hi - lo) / 2;
-        let mut fit = false;
-        for m in 0..n_modes {
-            if Instant::now() >= total_deadline {
-                break;
-            }
-            let sc = if m == 0 { axis8_or_step90_cache } else { step90_cache };
-            if let Some((sol, w, _)) = construct_cluster_blf(
-                pre,
-                base_items,
-                &templates,
-                sc,
-                mid,
-                Some(l_target),
-                m,
-                Some(total_deadline),
-            )? && w <= l_target
-                && let Some((out, rep)) = export_and_verify_case_a(pre, &sol, mid)?
-            {
-                cur_best_n = mid;
-                promoted_sol = Some((mid, out, rep));
-                fit = true;
-                if trace_enabled() {
-                    eprintln!("[MULTILEVEL] Cluster BLF PROMO n={mid} w={w:.1} mode={m}");
+        let mid_solved = Arc::new(AtomicBool::new(false));
+        let mid_win: Mutex<Option<(usize, SolutionOutput, CheckReport, f32)>> = Mutex::new(None);
+
+        mode_pool.install(|| {
+            modes.par_iter().for_each(|&m| {
+                let _guard = bind_cancel_flag(Some(Arc::clone(&mid_solved)));
+                if mid_solved.load(Ordering::Acquire) || Instant::now() >= total_deadline {
+                    return;
                 }
-                break;
+                let sc = if m == 0 || m >= 3 {
+                    axis8_or_step90_cache
+                } else {
+                    step90_cache
+                };
+                if let Ok(Some((sol, w, _))) = construct_cluster_blf(
+                    pre,
+                    base_items,
+                    &templates,
+                    sc,
+                    mid,
+                    Some(l_target),
+                    m,
+                    Some(total_deadline),
+                ) && w <= l_target
+                    && let Ok(Some((out, rep))) = export_and_verify_case_a(pre, &sol, mid)
+                {
+                    let mut guard = mid_win.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.is_none() {
+                        *guard = Some((m, out, rep, w));
+                    }
+                    mid_solved.store(true, Ordering::Release);
+                }
+            });
+        });
+
+        if let Some((m, out, rep, w)) = mid_win.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            cur_best_n = mid;
+            promoted_sol = Some((mid, out, rep));
+            if trace_enabled() {
+                eprintln!("[MULTILEVEL] Cluster BLF PROMO n={mid} w={w:.1} mode={m}");
             }
-        }
-        if fit {
             lo = mid + 1;
         } else {
             hi = mid - 1;
         }
     }
 
-    // Build warm-start at cur_best_n + 1 for Step 3 Melt (try modes and pick shortest width <= 1.15 * l_target).
+    // Build warm-start at cur_best_n + 1 in parallel across all modes + Tail-End Local Repack.
     let mut cached_next_sol: Option<(usize, SPSolution)> = None;
     let n_next = cur_best_n + 1;
     if n_next <= pre.n_ub_eff && Instant::now() < total_deadline {
-        let mut best_ws: Option<(SPSolution, f32, Vec<PlacedCluster>)> = None;
-        for m in 0..n_modes {
-            if Instant::now() >= total_deadline {
-                break;
+        let next_solved = Arc::new(AtomicBool::new(false));
+        let next_promo: Mutex<Option<(SolutionOutput, CheckReport)>> = Mutex::new(None);
+        let ws_results: Vec<Option<(SPSolution, f32, Vec<PlacedCluster>)>> = mode_pool.install(|| {
+            modes
+                .par_iter()
+                .map(|&m| {
+                    let _guard = bind_cancel_flag(Some(Arc::clone(&next_solved)));
+                    if next_solved.load(Ordering::Acquire) || Instant::now() >= total_deadline {
+                        return None;
+                    }
+                    let sc = if m == 0 || m >= 3 {
+                        axis8_or_step90_cache
+                    } else {
+                        step90_cache
+                    };
+                    let (sol, w, pcs) = construct_cluster_blf(
+                        pre,
+                        base_items,
+                        &templates,
+                        sc,
+                        n_next,
+                        None,
+                        m,
+                        Some(total_deadline),
+                    )
+                    .ok()??;
+                    if w <= l_target
+                        && let Ok(Some((out, rep))) = export_and_verify_case_a(pre, &sol, n_next)
+                    {
+                        let mut guard = next_promo.lock().unwrap_or_else(|p| p.into_inner());
+                        if guard.is_none() {
+                            *guard = Some((out, rep));
+                        }
+                        next_solved.store(true, Ordering::Release);
+                        return None;
+                    }
+                    Some((sol, w, pcs))
+                })
+                .collect()
+        });
+
+        if let Some((out, rep)) = next_promo.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            promoted_sol = Some((n_next, out, rep));
+        } else {
+            let mut best_ws: Option<(SPSolution, f32)> = None;
+            for (sol, w, _) in ws_results.into_iter().flatten() {
+                if best_ws.as_ref().is_none_or(|(_, bw)| w < *bw) {
+                    best_ws = Some((sol, w));
+                }
             }
-            let sc = if m == 0 { axis8_or_step90_cache } else { step90_cache };
-            if let Some((sol, w, pcs)) = construct_cluster_blf(
-                pre,
-                base_items,
-                &templates,
-                sc,
-                n_next,
-                None,
-                m,
-                Some(total_deadline),
-            )? {
-                if w <= l_target
-                    && let Some((out, rep)) = export_and_verify_case_a(pre, &sol, n_next)?
+            if let Some((mut sol, mut w)) = best_ws {
+                // Tail-End Local Repack on the rightmost ~30% before passing to Step 3 GLS.
+                if w > l_target
+                    && w <= l_target * 1.13
+                    && Instant::now() < total_deadline
+                    && let Ok(Some((repacked, rw))) = mode_pool.install(|| {
+                        repack_tail_blf(
+                            pre,
+                            base_items,
+                            &sol,
+                            n_next,
+                            axis8_or_step90_cache,
+                            Some(total_deadline),
+                        )
+                    })
                 {
-                    promoted_sol = Some((n_next, out, rep));
-                    best_ws = None;
-                    break;
+                    if trace_enabled() {
+                        eprintln!(
+                            "[MULTILEVEL] tail-repack n={n_next} {w:.1} -> {rw:.1} (-{:.1} mm)",
+                            w - rw
+                        );
+                    }
+                    sol = repacked;
+                    w = rw;
+                    if w <= l_target
+                        && let Some((out, rep)) = export_and_verify_case_a(pre, &sol, n_next)?
+                    {
+                        promoted_sol = Some((n_next, out, rep));
+                        return Ok(MultilevelResult {
+                            templates,
+                            promoted_sol,
+                            cached_next_sol: None,
+                        });
+                    }
                 }
-                if best_ws.as_ref().is_none_or(|(_, bw, _)| w < *bw) {
-                    best_ws = Some((sol, w, pcs));
+                if w <= l_target * 1.15 {
+                    if trace_enabled() {
+                        eprintln!("[MULTILEVEL] cached warm-start n={n_next} w={w:.1}");
+                    }
+                    cached_next_sol = Some((n_next, sol));
                 }
             }
-        }
-        if let Some((sol, w, _)) = best_ws
-            && w <= l_target * 1.15
-        {
-            if trace_enabled() {
-                eprintln!("[MULTILEVEL] cached warm-start n={n_next} w={w:.1}");
-            }
-            cached_next_sol = Some((n_next, sol));
         }
     }
 
