@@ -23,6 +23,7 @@ use crate::preprocess::{PreprocessedProblem, default_cde_config};
 use crate::solver::constructive::{
     BlfObjective, EPS_IN, OrderStrategy, PieceOrientCache, RotationPolicy, VerticalBias,
     construct_blf_layout, construct_blf_remaining, export_and_verify_case_a, rotated_bbox_fast,
+    should_abort,
 };
 use crate::solver::gls::{
     PoleSoA, adaptive_coordinate_descent, container_overlap_penalty, pair_overlap_penalty,
@@ -1464,9 +1465,9 @@ pub fn build_periodic_tiles(
     }
 
     // Backfill direct promotion check on top tiles for n_try = cur_best_n + 1..=n_ub_eff.
-    let promo_deadline = deadline + Duration::from_secs(if pre.n_ub_eff <= 14 { 2 } else { 4 });
+    let promo_deadline = deadline + Duration::from_millis(if pre.n_ub_eff <= 14 { 450 } else { 900 });
     for tile in tiles.iter().take(4) {
-        if Instant::now() >= promo_deadline {
+        if should_abort(Some(promo_deadline)) {
             break;
         }
         let cache = match tile.policy {
@@ -1478,7 +1479,7 @@ pub fn build_periodic_tiles(
         };
         let eff_policy = tile.policy;
         loop {
-            if Instant::now() >= promo_deadline {
+            if should_abort(Some(promo_deadline)) {
                 break;
             }
             let cur_best_n = promoted_sol.as_ref().map_or(best_n_so_far, |(n, _, _)| *n);

@@ -92,27 +92,25 @@ Chạy `batch <IN_DIR> <OUT_DIR>` sẽ tự động xuất **cùng lúc**:
 
 ---
 
-## 5. Kiến trúc `Thoai V3.0` & Kết quả Benchmark `val_30` / `val_100` (0% Overfit Đề Ẩn)
+## 5. Kiến trúc `Thoai V4.2` & Kết quả Benchmark `val_30` / `val_100` (0% Overfit Đề Ẩn)
 
 Nhánh **`Thoai`** xây dựng độc lập từ nền sạch `d5813bc` theo hướng tối ưu hình học & động học thuần túy (**0 đặc trưng hình dáng tập train**, an toàn tuyệt đối trên đa giác 256 đỉnh, hình tròn và thanh nghiêng đề ẩn):
 
 - **Exact Bounds & Fast Feasibility:** Diện tích bù `+0.5 mm` chuẩn xác từ `shape_cd`, chặn trên định lý Groemer/Thue cho đề tròn đồng bán kính, và kiểm tra bất khả thi 720 góc (`< 5 ms`).
-- **Interlocking Cluster & Parallel Warm-Start Pool:** Ghép cặp chéo trái–phải `(A, B)`, chồng mảnh cong `0°` (`((((`), nới overhang cho cặp cài răng lược góc nghiêng, chạy song song 6 chế độ Cluster BLF (`Mode 0 Defrag`, `Mode 5 Classic Inline`, `Horizontal-Lane 3/4`, `Mode 1/2`) + `repack_tail_blf`, co giãn ngân sách Step 2 thông minh theo `n_ub_eff` và 3-Tier Team Scaling.
-- **Cluster-Preserving Near-Target Micro-Squeeze:** Khi sát đích (`≤ 1.025 × L`), đẩy biên phải (`Right-Wall Tail Push`) và ép vi mô theo khe ít cắt nhất trực tiếp từ `best_feas_sol` để không phá vỡ cấu trúc cụm `91%`.
-- **4-Zone Shape-Agnostic `BAIL-TRAJ`:** Neo tiến độ tích lũy `≥ 2.0 mm` và cắt sớm 4 vùng thuần động học nén (`elapsed, stall, loss_stall, ratio, velocity`) với polling tức thời trong sweep.
+- **Interlocking Cluster, Ribbon-Complement & Parallel Warm-Start Pool:** Ghép cặp chéo trái–phải `(A, B)`, chồng mảnh cong `0°` (`((((`), tổ hợp cột bù khổ dọc `W = 1500 mm` cho bài mảnh lớn (`n_ub_eff ≤ 16`), chạy song song 6 chế độ Cluster BLF + `repack_tail_blf` (mở khóa trọn vẹn trên `m_cands[0]`), hủy sớm nhánh Step 2 khi đã chạm `n_ub_eff`, và 3-Tier Team Scaling.
+- **Cavity-Guided GLS, Ultra-Razor Burst & Sub-mm Stage-3 Finish:** Kết hợp cân bằng 50/50 giữa đội thuần uniform và đội lấy mẫu theo lưới hốc trống `30×8` (`Cavity-Guided`), tái sử dụng `TrackerSnapshot` phẳng CSR không cấp phát lặp trên heap, gom lực `RAZOR-RALLY` (kể cả đội 3 luồng) và ép vi bước dưới `1 mm` khi cách đích `≤ 15 mm`.
+- **Adaptive Sub-mm `BAIL-TRAJ` V4.2:** Neo tiến độ thích nghi theo khoảng cách còn lại (`eff_min_imprv`), cắt tức thời các mức `n+1` phẳng vô vọng (`Z0-HOPELESS 2.4s`, `Z1-FLAT 3.4s`, `Z2-FLAT 5.0s`), đồng thời mở kiên nhẫn cho vùng siêu sát đích (`rem_gap ≤ 14.5 mm`).
 
 ### Bảng điểm kiểm chứng (`--time 110 --threads 10 --seed 42`, 100% `CheckerF64` PASS)
 
 | Chỉ số | **`val_30` (30 file khóa cứng)** | **`val_100` (100 file khóa cứng)** | **Gộp `val_130` (129 file unique)** |
 |---|---:|---:|---:|
-| **Tổng số bộ (`Σn`)** | **`466` bộ** (`+5` vs `249bcff`) | **`1,872` bộ** (`+85` vs `bench_val_100`) | **`2,332` bộ** |
-| **Hiệu suất TB (`Mean Util`)** | **`79.127%`** | **`81.642%`** (`n_20s = 1,867`, `99.73%`) | **`81.081%`** |
-| **Tổng Waste Area (`ΣWA`)** | **`56,356,775 mm²`** | **`165,223,342 mm²`** | **`219,649,037 mm²`** |
-| **Tổng / TB `best_time_s`** | **`150.56s`** (`5.02s/file`) | **`768.9s`** (`7.69s/file`) | **`917.31s`** (`7.11s/file`) |
-| **Tổng / TB / Max `stop_t`** | **`533.41s`** (`17.78s`, max `42.46s`) | **`2,191.1s`** (`21.91s`, max `86.45s`*) | **`2,714.68s`** (`21.04s`) |
+| **Tổng số bộ (`Σn`)** | **`466` bộ** (`+5` vs `249bcff`, `25/30` thắng `(N→WA→T)`) | **`1,876` bộ** (`+4` vs V3.0, **`+89` vs `bench_val_100`, `69W/31T/0L`**) | **`2,336` bộ** |
+| **Hiệu suất TB (`Mean Util`)** | **`79.127%`** (`n_20s = 466`, `100%`) | **`81.775%`** (`n_20s = 1,871`, `99.73%`) | **`81.184%`** |
+| **Tổng Waste Area (`ΣWA`)** | **`56,356,775 mm²`** | **`164,023,775 mm²`** (`-1.20M mm²` vs V3.0) | **`218,449,469 mm²`** |
+| **Tổng / TB `best_time_s`** | **`146.8s`** (`4.89s/file`) | **`804.4s`** (`8.04s/file`) | **`949.1s`** (`7.36s/file`) |
+| **Tổng / TB / Max `stop_t`** | **`552.2s`** (`18.41s`, max `67.25s`) | **`2,224.1s`** (`22.24s`, max `101.58s`) | **`2,769.0s`** (`21.46s`) |
 | **Hậu kiểm `CheckerF64`** | **`30/30 PASS`** (`min_gap 1.0046 mm`) | **`100/100 PASS`** (`min_gap 1.0043 mm`) | **`129/129 PASS`** (`0` vi phạm) |
-
-*\*File lâu nhất `val_100` là `set_000380.json` (`86.45s`) giải bật lên `n = 12` (`81.08%`) ở `best_t = 80.50s` và dừng sau 5.95s.*
 
 - **Báo cáo `val_30`:** [reports/val30_thoai_110s.csv](reports/val30_thoai_110s.csv) · [reports/showdown_val30_110s.md](reports/showdown_val30_110s.md) · [reports/showdown_val30_30s.md](reports/showdown_val30_30s.md)
 - **Báo cáo `val_100`:** [reports/val100_thoai_110s.csv](reports/val100_thoai_110s.csv) · [reports/val100_thoai_110s.md](reports/val100_thoai_110s.md) · [reports/val100_deep_analysis.md](reports/val100_deep_analysis.md)

@@ -23,9 +23,11 @@ use nestforge::model::{PieceSpec, Placement, ProblemInput, SolutionOutput};
 use nestforge::preprocess::{PreprocessedProblem, default_cde_config};
 use nestforge::solver::constructive::{
     OrderStrategy, PieceOrientCache, RotationPolicy, VerticalBias, construct_blf_layout,
-    export_and_verify_case_a, BlfObjective,
+    export_and_verify_case_a, ruin_recreate_near_target, BlfObjective,
 };
-use nestforge::solver::gls::{CollisionTracker, GlsWeights, shrink_strip_at_split};
+use nestforge::solver::gls::{
+    CollisionTracker, GlobalLevelProgress, GlsWeights, shrink_strip_at_split,
+};
 use nestforge::solver::multilevel::{
     ClusterFilter, cluster_member_world_dt, coarsen_clusters, construct_cluster_blf,
 };
@@ -721,5 +723,135 @@ fn test_relax_reduces_overlap_after_shrink() {
         let dt = pi.d_transf();
         assert!(dt.rotation().is_finite());
         assert!(dt.translation().0.is_finite() && dt.translation().1.is_finite());
+    }
+}
+
+#[test]
+fn test_v4_pole_prescreen_matches_exact_eval() {
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000000.json")).unwrap();
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let cde_cfg = default_cde_config();
+    let base_items = pre
+        .build_jagua_items_case_a(cde_cfg, Some(0.001), Some((0.01, 0.01)))
+        .unwrap();
+    let inst = pre
+        .build_jagua_instance_from_items(&base_items, 4, pre.l_target_case_a() * 1.3, cde_cfg)
+        .unwrap();
+    let cache = PieceOrientCache::build(&pre, &inst, RotationPolicy::Step90);
+    let (sol, cur_w) = construct_blf_layout(
+        &pre,
+        &inst,
+        &cache,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut prob = SPProblem::new(inst).unwrap();
+    prob.restore(&sol);
+    let mut tracker = CollisionTracker::from_problem(&prob, pre.pieces.len());
+    tracker.refresh_cavity_boxes(&cache.area_by_type, cur_w, pre.w_jagua_case_a());
+    assert!(!tracker.cavity_boxes.is_empty());
+
+    let weights = GlsWeights::new(tracker.n);
+    let mut rng = FastRng::seed_from_u64(0x5634_7E57);
+    let mut checked = 0usize;
+    let mut exact_hits = 0usize;
+    for _ in 0..200 {
+        let id = rng.range_usize(tracker.n);
+        let th = rng.range_f32(0.0, std::f32::consts::TAU);
+        let tx = rng.range_f32(-50.0, cur_w + 50.0);
+        let ty = rng.range_f32(-50.0, pre.w_jagua_case_a() + 50.0);
+        let dt = DTransformation::new(th, (tx, ty));
+        let full = tracker
+            .eval_candidate(&prob, &weights, id, dt, f32::INFINITY)
+            .expect("infinite cutoff must return Some");
+        assert!(full >= 0.0 && full.is_finite());
+
+        if full > 1.0 {
+            let cut_lo = full * 0.5;
+            let rej = tracker.eval_candidate(&prob, &weights, id, dt, cut_lo);
+            assert!(
+                rej.is_none(),
+                "expected cutoff rejection: full={full} cut_lo={cut_lo} got={rej:?}"
+            );
+            let cut_hi = full * 1.05 + 1.0;
+            let acc = tracker
+                .eval_candidate(&prob, &weights, id, dt, cut_hi)
+                .expect("above-loss cutoff must accept");
+            assert!(
+                (acc - full).abs() <= 1e-3 * full.max(1.0),
+                "prescreen mismatch: acc={acc} full={full}"
+            );
+            exact_hits += 1;
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 200);
+    assert!(exact_hits >= 10, "expected overlapping candidates to be verified");
+}
+
+#[test]
+fn test_v4_adaptive_min_imprv_razor_zone() {
+    let progress = GlobalLevelProgress::new(6001.0, 6035.0, 90_000, true);
+    std::thread::sleep(Duration::from_millis(12));
+    progress.report_width(6004.7);
+    let t1 = progress.last_imprv_ms();
+    assert!(t1 > 0, "first improvement to 6004.7 must update last_imprv_ms");
+
+    std::thread::sleep(Duration::from_millis(15));
+    // 1.8 mm drop inside Razor Zone (6004.7 -> 6002.9): must NOT freeze anchor despite < 2.10 mm!
+    progress.report_width(6002.9);
+    let t2 = progress.last_imprv_ms();
+    assert!(
+        t2 > t1,
+        "sub-2mm razor improvement (6004.7 -> 6002.9) must advance last_imprv_ms: t1={t1} t2={t2}"
+    );
+}
+
+#[test]
+fn test_v4_ruin_recreate_near_target_valid() {
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000000.json")).unwrap();
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let cde_cfg = default_cde_config();
+    let base_items = pre
+        .build_jagua_items_case_a(cde_cfg, Some(0.001), Some((0.01, 0.01)))
+        .unwrap();
+    let n_sets = 26usize;
+    let inst = pre
+        .build_jagua_instance_from_items(&base_items, n_sets, pre.l_target_case_a() * 1.4, cde_cfg)
+        .unwrap();
+    let cache = PieceOrientCache::build(&pre, &inst, RotationPolicy::Step90);
+    let (mut sol, w0) = construct_blf_layout(
+        &pre,
+        &inst,
+        &cache,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    // Create a near-target strip width slightly over l_target to exercise LNS safely.
+    if w0 <= pre.l_target_case_a() {
+        let mut p = SPProblem::new(inst.clone()).unwrap();
+        p.restore(&sol);
+        p.change_strip_width(pre.l_target_case_a() * 1.008).unwrap();
+        sol = p.save();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let lns_res = ruin_recreate_near_target(&pre, &inst, &sol, &cache, 42, deadline).unwrap();
+    if let Some((new_sol, new_w)) = lns_res {
+        assert!(new_w < sol.strip_width());
+        if new_w <= pre.l_target_case_a() {
+            let ver = export_and_verify_case_a(&pre, &new_sol, n_sets).unwrap();
+            assert!(ver.is_some(), "LNS solution at <= l_target must pass CheckerF64");
+        }
     }
 }

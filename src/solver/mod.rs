@@ -568,9 +568,11 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                 step2_budget.min(Duration::from_secs(3))
             };
 
+            let step2_cancel = Arc::new(AtomicBool::new(false));
             let (p_out, m_out): (Option<Result<PeriodicWarmStartResult>>, Option<Result<MultilevelResult>>) =
                 rayon::join(
                     || {
+                        let _g = bind_cancel_flag(Some(Arc::clone(&step2_cancel)));
                         if run_periodic {
                             Some(build_periodic_tiles(
                                 pre,
@@ -589,7 +591,7 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                     },
                     || {
                         if run_multilevel {
-                            Some(build_multilevel_clusters_and_promote(
+                            let out = build_multilevel_clusters_and_promote(
                                 pre,
                                 &init.base_items,
                                 axis8_cache.as_ref().unwrap_or(&init.step90_cache),
@@ -598,7 +600,16 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                                 m_budget,
                                 m_threads,
                                 cfg.seed ^ 0xA5A5_5A5A_F0F0_0F0F,
-                            ))
+                            );
+                            if let Ok(ref mr) = out
+                                && mr
+                                    .promoted_sol
+                                    .as_ref()
+                                    .is_some_and(|(pn, _, rep)| *pn >= pre.n_ub_eff && rep.valid)
+                            {
+                                step2_cancel.store(true, Ordering::Release);
+                            }
+                            Some(out)
                         } else {
                             None
                         }
@@ -808,11 +819,11 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
             ws_tasks.push(WsTask::PureBlf(true));
 
             let max_ws_ms: u64 = if total_pieces > 800 {
-                12_000
+                9_500
             } else if total_pieces > 450 {
-                7_500
+                6_200
             } else {
-                4_500
+                3_600
             };
             let ws_budget = rem_now
                 .mul_f64(0.22)
@@ -963,7 +974,7 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
             let mut m_cands: Vec<(SPSolution, f32)> = Vec::new();
             let mut p_cands: Vec<(SPSolution, f32)> = Vec::new();
             let mut b_cands: Vec<(SPSolution, f32)> = Vec::new();
-            let had_step2_cluster_ws = level_cluster_ws.is_some();
+            let step2_cluster_w: Option<f32> = level_cluster_ws.as_ref().map(|s| s.strip_width());
             if let Some(csol) = level_cluster_ws {
                 let cw = csol.strip_width();
                 m_cands.push((csol, cw));
@@ -1030,8 +1041,8 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                 }
             }
             if repack_promoted.is_none()
-                && !had_step2_cluster_ws
                 && let Some((msol, mw)) = m_cands.first_mut()
+                && step2_cluster_w.is_none_or(|sw| (*mw - sw).abs() > 0.5)
                 && *mw > l_target
                 && *mw <= l_target * 1.13
                 && Instant::now() < level_deadline
@@ -1169,6 +1180,12 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                     w = star_w;
                 }
 
+                // Tight multi-thread guardrail when W_star is already near-target (prevents burning 30% CPU on wide Periodic).
+                if spec.team_threads >= 2 && star_w <= l_target * 1.035 && w > star_w + 45.0 {
+                    sol = star_sol.clone();
+                    w = star_w;
+                }
+
                 // Quality Guardrail: never waste a core on a blown-up layout > 7.5% behind W_star.
                 if spec.init_source != InitSource::Blf && w > star_w * 1.075 {
                     if let Some((bs, bw)) = b_cands.first()
@@ -1204,6 +1221,8 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                     let axis8_cache = effective_axis8_cache;
                     let allow_elite_follow =
                         (tid + 1 == teams.len()) && teams.len() >= 5 && spec.team_threads == 1;
+                    let allow_razor_rally = (tid == 1 && spec.team_threads >= 2)
+                        || ((tid >= teams.len() / 2) && teams.len() >= 4 && spec.team_threads == 1);
 
                     scope.spawn(move || {
                         let _cancel_guard = bind_cancel_flag(Some(Arc::clone(solved_flag)));
@@ -1240,6 +1259,7 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                                     team_seed,
                                     cfg.enable_relax,
                                     allow_elite_follow,
+                                    allow_razor_rally,
                                     level_deadline,
                                     solved_flag.as_ref(),
                                     progress,

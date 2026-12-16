@@ -92,6 +92,7 @@ struct CandidateSpec {
     member_types: Vec<usize>,
     h_target: f32,
     is_homogeneous: bool,
+    is_ribbon: bool,
 }
 
 #[derive(Clone)]
@@ -1381,6 +1382,7 @@ fn generate_cluster_candidates(
                 member_types,
                 h_target,
                 is_homogeneous,
+                is_ribbon: false,
             });
         }
     };
@@ -1483,7 +1485,80 @@ fn generate_cluster_candidates(
         }
     }
 
-    cands.truncate(20);
+    // 3. Sheet-Width Ribbon-Complement Column Candidates `(k*A + B)` (strictly scoped to large-piece n_ub_eff <= 16):
+    // Targets pieces whose 1-copy or 2-copy vertical stack leaves a 230..580 mm dead horizontal strip
+    // below W = 1500 mm, pairing them with a complementary-height piece B so total column height fills [89%, 99.6%] of W.
+    drop(push_cand);
+    if pre.n_ub_eff <= 16 {
+        let mut ribbon_types: Vec<usize> = (0..n_types)
+            .filter(|&t| {
+                !is_circle[t]
+                    && n_verts[t] <= 80
+                    && pre.pieces[t].quantity * pre.n_ub_eff >= 4
+            })
+            .collect();
+        ribbon_types.sort_by(|&a, &b| {
+            let sa = pre.pieces[a].area * (pre.pieces[a].quantity as f64);
+            let sb = pre.pieces[b].area * (pre.pieces[b].quantity as f64);
+            sb.total_cmp(&sa)
+        });
+        let mut dims_by_type: Vec<(f32, f32)> = Vec::with_capacity(n_types);
+        for (t, piece) in pre.pieces.iter().enumerate() {
+            let mb = rotated_bbox_fast(base_items[t].shape_cd().as_ref(), piece.min_rect_angle as f32);
+            dims_by_type.push((mb.width().min(mb.height()), mb.width().max(mb.height())));
+        }
+        let mut ribbon_added = 0usize;
+        'ribbon: for &a in ribbon_types.iter().take(5) {
+            let (d_min_a, d_max_a) = dims_by_type[a];
+            for h_a in [d_max_a, d_min_a] {
+                if !(380.0..=980.0).contains(&h_a) {
+                    continue;
+                }
+                let k = ((w_jagua - 2.0) / h_a).floor() as usize;
+                if !(1..=2).contains(&k) || pre.pieces[a].quantity * pre.n_ub_eff < 4 * k {
+                    continue;
+                }
+                let rem_h = w_jagua - (k as f32) * h_a;
+                if !(230.0..=580.0).contains(&rem_h) {
+                    continue;
+                }
+                let mut best_b: Option<(f32, usize)> = None;
+                for &b in &ribbon_types {
+                    if b == a || k * n_verts[a] + n_verts[b] > 240 {
+                        continue;
+                    }
+                    let (d_min_b, d_max_b) = dims_by_type[b];
+                    for h_b in [d_max_b, d_min_b] {
+                        if h_b >= 0.65 * rem_h && h_b <= 0.985 * rem_h {
+                            let cov = ((k as f32) * h_a + h_b) / w_jagua;
+                            if cov >= 0.89 && best_b.is_none_or(|(bc, _)| cov > bc) {
+                                best_b = Some((cov, b));
+                            }
+                        }
+                    }
+                }
+                if let Some((_, b)) = best_b {
+                    let mut members = vec![a; k];
+                    members.push(b);
+                    let dup = cands.iter().any(|c| c.member_types == members);
+                    if !dup && members.len() >= 2 && members.len() <= 6 && w_jagua - 0.5 > 2.0 {
+                        cands.push(CandidateSpec {
+                            member_types: members,
+                            h_target: w_jagua - 0.5,
+                            is_homogeneous: false,
+                            is_ribbon: true,
+                        });
+                        ribbon_added += 1;
+                        if ribbon_added >= 4 {
+                            break 'ribbon;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    cands.truncate(24);
     (cands, single_fill)
 }
 
@@ -2024,9 +2099,21 @@ fn optimize_cluster_template(
     let avg_single_fill = weighted_single_fill / total_area.max(1e-3);
     let gain_over_single = box_fill - avg_single_fill;
 
-    let accept = gain_over_single >= 0.025
+    let full_col_sheet_eff = if spec.is_ribbon
+        && !spec.is_homogeneous
+        && local_bbox.height() >= 0.86 * w_jagua
+    {
+        total_area / (local_bbox.width().max(1.0) * w_jagua)
+    } else {
+        0.0
+    };
+    let accept = (gain_over_single >= 0.025
         && ((box_fill >= 0.72 && gain_over_single >= 0.035)
-            || (spec.is_homogeneous && box_fill >= 0.80));
+            || (spec.is_homogeneous && box_fill >= 0.80)))
+        || (spec.is_ribbon
+            && full_col_sheet_eff >= 0.72
+            && box_fill >= 0.70
+            && gain_over_single >= 0.01);
     if !accept {
         return Ok(None);
     }

@@ -1022,3 +1022,144 @@ pub fn repack_tail_blf(
     }
     Ok(best)
 }
+
+/// Targeted Near-Target Ruin-and-Recreate LNS:
+/// Excavates the rightmost protruding tail items plus up to 3 items bordering the largest
+/// internal low-density pocket (`x < 0.85 * l_target`), keeping intact clusters frozen, and
+/// repacks only those excavated items via exact multi-order CDE BLF within a strict 150 ms cap.
+pub fn ruin_recreate_near_target(
+    pre: &PreprocessedProblem,
+    instance: &SPInstance,
+    sol: &SPSolution,
+    cache: &PieceOrientCache,
+    seed: u64,
+    deadline: Instant,
+) -> Result<Option<(SPSolution, f32)>> {
+    let orig_w = sol.strip_width();
+    let l_target = pre.l_target_case_a();
+    if !orig_w.is_finite()
+        || orig_w <= l_target
+        || orig_w > l_target * 1.016
+        || should_abort(Some(deadline))
+    {
+        return Ok(None);
+    }
+
+    let lns_deadline = deadline.min(Instant::now() + Duration::from_millis(150));
+    let mut probe = SPProblem::new(instance.clone())?;
+    probe.restore(sol);
+    let n_placed = probe.n_placed_items();
+    if n_placed < 8 {
+        return Ok(None);
+    }
+
+    let mut ranked: Vec<(PItemKey, f32, Rect, usize)> = probe
+        .layout()
+        .placed_items()
+        .iter()
+        .map(|(pk, pi)| {
+            let bb = pi.shape().bbox();
+            (pk, bb.x_max, bb, pi.item().idx())
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let base_tail = (n_placed / 18).clamp(4, 14);
+    let mut ruin_pks: Vec<PItemKey> = Vec::with_capacity(20);
+    for &(pk, x_max, _, _) in &ranked {
+        if ruin_pks.len() < base_tail || (x_max > l_target - 8.0 && ruin_pks.len() < 16) {
+            ruin_pks.push(pk);
+        } else {
+            break;
+        }
+    }
+
+    // Locate lowest-occupancy internal cell in a 15x4 grid over [0, 0.85 * l_target] x [0, w_jagua]
+    // and excavate up to 3 non-tail pieces bordering that pocket so tail pieces can jump inward.
+    let w_jagua = pre.w_jagua_case_a().max(1.0);
+    let x_lim = (l_target * 0.85).max(1.0);
+    const GX: usize = 15;
+    const GY: usize = 4;
+    let mut occ = [0.0_f32; GX * GY];
+    let cell_w = x_lim / (GX as f32);
+    let cell_h = w_jagua / (GY as f32);
+    for &(_, _, bb, tidx) in &ranked {
+        if bb.x_min >= x_lim {
+            continue;
+        }
+        let ix0 = ((bb.x_min / cell_w).floor() as isize).clamp(0, (GX - 1) as isize) as usize;
+        let ix1 = ((bb.x_max.min(x_lim) / cell_w).floor() as isize).clamp(0, (GX - 1) as isize) as usize;
+        let iy0 = ((bb.y_min / cell_h).floor() as isize).clamp(0, (GY - 1) as isize) as usize;
+        let iy1 = ((bb.y_max / cell_h).floor() as isize).clamp(0, (GY - 1) as isize) as usize;
+        let cnt = ((ix1 - ix0 + 1) * (iy1 - iy0 + 1)).max(1) as f32;
+        let share = cache.area_by_type[tidx] / cnt;
+        for iy in iy0..=iy1 {
+            for ix in ix0..=ix1 {
+                occ[iy * GX + ix] += share;
+            }
+        }
+    }
+    let mut best_cell = 0usize;
+    let mut best_occ = f32::INFINITY;
+    for (ci, &v) in occ.iter().enumerate() {
+        if v < best_occ {
+            best_occ = v;
+            best_cell = ci;
+        }
+    }
+    let cx0 = (best_cell % GX) as f32 * cell_w - 0.35 * cell_w;
+    let cx1 = ((best_cell % GX) + 1) as f32 * cell_w + 0.35 * cell_w;
+    let cy0 = (best_cell / GX) as f32 * cell_h - 0.35 * cell_h;
+    let cy1 = ((best_cell / GX) + 1) as f32 * cell_h + 0.35 * cell_h;
+    let mut cav_added = 0usize;
+    for &(pk, _, bb, _) in &ranked {
+        if cav_added >= 3 {
+            break;
+        }
+        if ruin_pks.contains(&pk) {
+            continue;
+        }
+        if bb.x_min <= cx1 && cx0 <= bb.x_max && bb.y_min <= cy1 && cy0 <= bb.y_max {
+            ruin_pks.push(pk);
+            cav_added += 1;
+        }
+    }
+
+    let combos = [
+        (OrderStrategy::AreaDesc, VerticalBias::BottomLeft, BlfObjective::MinXMax),
+        (OrderStrategy::ConcaveFirst, VerticalBias::TopLeft, BlfObjective::MinXMax),
+        (
+            OrderStrategy::Jittered(seed ^ 0x4C4E_535F_7A11),
+            VerticalBias::Alternating,
+            BlfObjective::MinXMax,
+        ),
+    ];
+
+    let target_cap = (orig_w - 0.25).max(l_target);
+    let mut best: Option<(SPSolution, f32)> = None;
+    for &(ord, bias, obj) in &combos {
+        if should_abort(Some(lns_deadline)) {
+            break;
+        }
+        let mut prob = probe.clone();
+        for &pk in &ruin_pks {
+            prob.remove_item(pk);
+        }
+        if prob.change_strip_width(target_cap).is_err() {
+            continue;
+        }
+        if let Ok(Some((cand_sol, cand_w))) =
+            construct_blf_remaining(pre, &mut prob, cache, ord, bias, obj, Some(lns_deadline))
+            && prob.item_demand_qtys().iter().all(|&q| q == 0)
+            && cand_w < orig_w - 0.25
+        {
+            if cand_w <= l_target {
+                return Ok(Some((cand_sol, cand_w)));
+            }
+            if best.as_ref().is_none_or(|(_, bw)| cand_w < *bw) {
+                best = Some((cand_sol, cand_w));
+            }
+        }
+    }
+    Ok(best)
+}
