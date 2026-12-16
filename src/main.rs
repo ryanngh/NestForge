@@ -15,7 +15,7 @@ use nestforge::checker::{CheckerConfig, verify_solution};
 use nestforge::export::write_solution_json;
 use nestforge::model::{ProblemInput, SolutionOutput};
 use nestforge::preprocess::PreprocessedProblem;
-use nestforge::solver::{SolveResult, SolverConfig, solve};
+use nestforge::solver::{SolveResult, SolverConfig, default_threads, solve};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -64,7 +64,7 @@ struct Cli {
     #[arg(long, value_name = "COMPARE_CSV")]
     compare_csv: Option<PathBuf>,
 
-    /// Concurrent child file jobs (`--benchmark` defaults to 4; `batch` defaults to 1)
+    /// Concurrent child file jobs (default: 1)
     #[arg(long)]
     jobs: Option<usize>,
 
@@ -72,9 +72,9 @@ struct Cli {
     #[arg(long, default_value_t = 110.0)]
     time: f64,
 
-    /// Number of worker threads per file
-    #[arg(long, default_value_t = 16)]
-    threads: usize,
+    /// Number of worker threads per file (default: available CPU cores / jobs)
+    #[arg(long)]
+    threads: Option<usize>,
 
     /// RNG seed
     #[arg(long, default_value_t = 42)]
@@ -91,6 +91,14 @@ struct Cli {
     /// Disable early-bailout heuristics (run full time budget)
     #[arg(long)]
     no_bailout: bool,
+
+    /// Disable Multilevel Coarsen -> Pack -> Melt warm-start
+    #[arg(long)]
+    no_multilevel: bool,
+
+    /// Disable Simultaneous Pole-Gradient Relaxation
+    #[arg(long)]
+    no_relax: bool,
 
     /// Positional invocation: `<in.json> <out.json>` or `<solve|batch|verify|info> <args...>`
     #[arg(value_name = "ARG")]
@@ -150,13 +158,20 @@ fn main() -> Result<()> {
         );
     }
 
-    let solver_cfg = SolverConfig {
+    let cores = default_threads();
+    let make_cfg = |jobs: usize| SolverConfig {
         time_limit: Duration::from_secs_f64(cli.time.max(0.1)),
-        threads: cli.threads.max(1),
+        threads: cli
+            .threads
+            .unwrap_or_else(|| (cores / jobs.max(1)).max(1))
+            .max(1),
         seed: cli.seed,
         enable_gls: !cli.no_gls,
         enable_periodic: !cli.no_periodic,
         enable_early_bailout: !cli.no_bailout,
+        enable_multilevel: !cli.no_multilevel,
+        enable_relax: !cli.no_relax,
+        checkpoint_path: None,
     };
 
     if let Some(manifest_path) = cli.benchmark {
@@ -169,25 +184,38 @@ fn main() -> Result<()> {
         let out_md = cli
             .out_md
             .unwrap_or_else(|| PathBuf::from("bench_nestforge.md"));
+        let jobs = cli.jobs.unwrap_or(1);
         return run_benchmark_manifest(
             &manifest_path,
             &dataset_dir,
             &out_csv,
             &out_md,
             cli.compare_csv.as_deref(),
-            &solver_cfg,
-            cli.jobs.unwrap_or(4),
+            &make_cfg(jobs),
+            jobs,
         );
     }
 
     if let Some(input_path) = cli.bench_file {
+        let solver_cfg = make_cfg(1);
         let (res, _) = solve_with_summary(&input_path, &solver_cfg)?;
         println!("{}", serde_json::to_string(&res)?);
         return Ok(());
     }
 
     if let Some(dirs) = cli.batch {
-        return run_batch(&dirs[0], &dirs[1], &solver_cfg, cli.jobs.unwrap_or(1));
+        let default_csv = default_batch_csv_path(&dirs[1]);
+        let csv_path = cli.out_csv.as_deref().unwrap_or(&default_csv);
+        let jobs = cli.jobs.unwrap_or(1);
+        let solver_cfg = make_cfg(jobs);
+        return run_batch(
+            &dirs[0],
+            &dirs[1],
+            &solver_cfg,
+            jobs,
+            Some(csv_path),
+            cli.out_md.as_deref(),
+        );
     }
 
     let pos: Vec<&str> = cli.positional.iter().map(String::as_str).collect();
@@ -196,16 +224,22 @@ fn main() -> Result<()> {
             return run_single(
                 Path::new(in_path),
                 Path::new(out_path),
-                &solver_cfg,
+                &make_cfg(1),
                 cli.json_summary,
             );
         }
         ["batch", in_dir, out_dir] => {
+            let out_dir_path = Path::new(out_dir);
+            let default_csv = default_batch_csv_path(out_dir_path);
+            let csv_path = cli.out_csv.as_deref().unwrap_or(&default_csv);
+            let jobs = cli.jobs.unwrap_or(1);
             return run_batch(
                 Path::new(in_dir),
-                Path::new(out_dir),
-                &solver_cfg,
-                cli.jobs.unwrap_or(1),
+                out_dir_path,
+                &make_cfg(jobs),
+                jobs,
+                Some(csv_path),
+                cli.out_md.as_deref(),
             );
         }
         ["verify", in_path, out_path] => {
@@ -220,7 +254,7 @@ fn main() -> Result<()> {
             return run_single(
                 Path::new(in_path),
                 Path::new(out_path),
-                &solver_cfg,
+                &make_cfg(1),
                 cli.json_summary,
             );
         }
@@ -296,12 +330,41 @@ fn run_verify(input_path: &Path, output_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn fmt_time_col(secs: f64) -> String {
+    if (secs - secs.round()).abs() < 1e-3 {
+        format!("n_{:.0}s", secs.round())
+    } else {
+        format!("n_{secs:.1}s")
+    }
+}
+
+fn time_checkpoint_labels(time_limit: Duration) -> ((f64, String), (f64, String), String) {
+    let t_s = time_limit.as_secs_f64();
+    if (t_s - 110.0).abs() < 1e-6 {
+        return (
+            (20.0, "n_20s".to_string()),
+            (60.0, "n_60s".to_string()),
+            "n_110s".to_string(),
+        );
+    }
+    let (t1, t2) = if t_s >= 5.0 {
+        let a = (t_s * 0.2).round().clamp(1.0, t_s - 2.0);
+        let b = (t_s * 0.6).round().clamp(a + 1.0, t_s - 1.0);
+        (a, b)
+    } else {
+        (t_s * 0.25, t_s * 0.60)
+    };
+    ((t1, fmt_time_col(t1)), (t2, fmt_time_col(t2)), fmt_time_col(t_s))
+}
+
 fn build_bench_result(
     file_name: String,
     pre: &PreprocessedProblem,
     res: &SolveResult,
+    cfg: &SolverConfig,
 ) -> FileBenchResult {
     let best_n = res.report.n_sets;
+    let ((t1, _), (t2, _), _) = time_checkpoint_labels(cfg.time_limit);
     let best_at = |cutoff: f64| -> usize {
         res.history
             .iter()
@@ -329,8 +392,8 @@ fn build_bench_result(
         n_ub: pre.n_ub,
         n_ub_eff: pre.n_ub_eff,
         n_lbf: res.n_lbf,
-        n_20s: best_at(20.0),
-        n_60s: best_at(60.0),
+        n_20s: best_at(t1),
+        n_60s: best_at(t2),
         n_110s: best_n,
         best_time_s,
         total_time_s: res.elapsed.as_secs_f64(),
@@ -362,7 +425,7 @@ fn solve_with_summary(
     let input = ProblemInput::from_file(input_path)?;
     let pre = PreprocessedProblem::new(input)?;
     let res = solve(&pre, cfg)?;
-    let summary = build_bench_result(file_name, &pre, &res);
+    let summary = build_bench_result(file_name, &pre, &res, cfg);
     Ok((summary, res))
 }
 
@@ -372,7 +435,9 @@ fn run_single(
     cfg: &SolverConfig,
     json_summary: bool,
 ) -> Result<()> {
-    let (summary, res) = solve_with_summary(input_path, cfg)?;
+    let mut run_cfg = cfg.clone();
+    run_cfg.checkpoint_path = Some(output_path.to_path_buf());
+    let (summary, res) = solve_with_summary(input_path, &run_cfg)?;
     if !res.report.valid {
         bail!(
             "Internal solver produced invalid solution: {:?}",
@@ -423,6 +488,12 @@ fn run_child_solve_file(
     if !cfg.enable_early_bailout {
         cmd.arg("--no-bailout");
     }
+    if !cfg.enable_multilevel {
+        cmd.arg("--no-multilevel");
+    }
+    if !cfg.enable_relax {
+        cmd.arg("--no-relax");
+    }
     let output = cmd
         .output()
         .with_context(|| format!("failed to spawn child for {}", in_path.display()))?;
@@ -443,11 +514,38 @@ fn run_child_solve_file(
     Ok(parsed)
 }
 
+fn default_batch_csv_path(output_dir: &Path) -> PathBuf {
+    output_dir.join("results.csv")
+}
+
+fn failed_bench_row(file: String, err: String) -> FileBenchResult {
+    FileBenchResult {
+        file,
+        n_types: 0,
+        pieces_per_set: 0,
+        n_ub: 0,
+        n_ub_eff: 0,
+        n_lbf: 0,
+        n_20s: 0,
+        n_60s: 0,
+        n_110s: 0,
+        best_time_s: 0.0,
+        total_time_s: 0.0,
+        wa_mm2: 9_000_000.0,
+        util_pct: 0.0,
+        min_gap_mm: 0.0,
+        checker_ok: false,
+        error: Some(err),
+    }
+}
+
 fn run_batch(
     input_dir: &Path,
     output_dir: &Path,
     cfg: &SolverConfig,
     jobs: usize,
+    out_csv: Option<&Path>,
+    out_md: Option<&Path>,
 ) -> Result<()> {
     let batch_start = Instant::now();
     fs::create_dir_all(output_dir)
@@ -468,12 +566,15 @@ fn run_batch(
     let mut fail_cnt = 0usize;
     let mut sum_n = 0usize;
     let mut max_file_t = 0.0_f64;
+    let mut rows: Vec<FileBenchResult> = Vec::with_capacity(total);
 
     if jobs == 1 {
         for (idx, path) in files.iter().enumerate() {
             let name = path.file_name().unwrap();
             let out_path = output_dir.join(name);
-            match solve_with_summary(path, cfg).and_then(|(summary, res)| {
+            let mut run_cfg = cfg.clone();
+            run_cfg.checkpoint_path = Some(out_path.clone());
+            match solve_with_summary(path, &run_cfg).and_then(|(summary, res)| {
                 if !res.report.valid {
                     bail!(
                         "Internal solver produced invalid solution: {:?}",
@@ -498,10 +599,13 @@ fn run_batch(
                         s.total_time_s,
                         s.min_gap_mm
                     );
+                    rows.push(s);
                 }
                 Err(e) => {
                     fail_cnt += 1;
-                    eprintln!("[{:>2}/{total}] {} FAIL: {e}", idx + 1, name.to_string_lossy());
+                    let fname = name.to_string_lossy().into_owned();
+                    eprintln!("[{:>2}/{total}] {fname} FAIL: {e}", idx + 1);
+                    rows.push(failed_bench_row(fname, e.to_string()));
                 }
             }
         }
@@ -557,18 +661,37 @@ fn run_batch(
         });
 
         let guard = results.lock().unwrap();
-        for opt in guard.iter() {
+        for (i, opt) in guard.iter().enumerate() {
             match opt.as_ref().expect("all batch files processed") {
                 Ok(s) if s.checker_ok => {
                     pass_cnt += 1;
                     sum_n += s.n_110s;
                     max_file_t = max_file_t.max(s.total_time_s);
+                    rows.push(s.clone());
                 }
-                _ => {
+                Ok(s) => {
                     fail_cnt += 1;
+                    rows.push(s.clone());
+                }
+                Err(e) => {
+                    fail_cnt += 1;
+                    let fname = files[i]
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "unknown.json".to_string());
+                    rows.push(failed_bench_row(fname, e.to_string()));
                 }
             }
         }
+    }
+
+    if let Some(csv_path) = out_csv {
+        write_csv_report(csv_path, &rows, cfg)?;
+        println!("Wrote CSV: {}", csv_path.display());
+    }
+    if let Some(md_path) = out_md {
+        write_md_report(md_path, &rows, None, cfg, jobs)?;
+        println!("Wrote Markdown: {}", md_path.display());
     }
 
     println!(
@@ -604,6 +727,12 @@ fn run_child_bench_file(
     }
     if !cfg.enable_early_bailout {
         cmd.arg("--no-bailout");
+    }
+    if !cfg.enable_multilevel {
+        cmd.arg("--no-multilevel");
+    }
+    if !cfg.enable_relax {
+        cmd.arg("--no-relax");
     }
     let output = cmd
         .output()
@@ -659,12 +788,13 @@ fn load_compare_csv(path: &Path) -> Result<HashMap<String, ReferenceRow>> {
     Ok(map)
 }
 
-fn write_csv_report(path: &Path, rows: &[FileBenchResult]) -> Result<()> {
+fn write_csv_report(path: &Path, rows: &[FileBenchResult], cfg: &SolverConfig) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let mut csv = String::from(
-        "file,n_types,pieces_per_set,n_ub,n_ub_eff,n_lbf,n_20s,n_60s,n_110s,best_time_s,total_time_s,wa_mm2,util_pct,min_gap_mm,checker_ok\n",
+    let ((_, lbl1), (_, lbl2), lbl_final) = time_checkpoint_labels(cfg.time_limit);
+    let mut csv = format!(
+        "file,n_types,pieces_per_set,n_ub,n_ub_eff,n_lbf,{lbl1},{lbl2},{lbl_final},best_time_s,total_time_s,wa_mm2,util_pct,min_gap_mm,checker_ok\n"
     );
     for r in rows {
         let _ = writeln!(
@@ -717,21 +847,26 @@ fn write_md_report(
     let hit_ub_m1 = rows.iter().filter(|r| r.n_110s + 1 >= r.n_ub_eff).count();
 
     let mut md = String::new();
-    let mode_tag = match (cfg.enable_gls, cfg.enable_periodic) {
-        (false, _) => "Constructive Only",
-        (true, false) => "GLS Only",
-        (true, true) => "NestForge v2.3",
+    let mode_tag = match (cfg.enable_gls, cfg.enable_periodic, cfg.enable_multilevel, cfg.enable_relax) {
+        (false, _, _, _) => "Constructive Only",
+        (true, false, false, false) => "GLS Only",
+        (true, true, false, false) => "NestForge v2.3",
+        (true, true, true, false) => "NestForge v3 (Multilevel)",
+        (true, true, false, true) => "NestForge v3 (Relax)",
+        _ => "NestForge v3",
     };
     let _ = writeln!(md, "# {mode_tag} Benchmark (`val_benchmark_30.json`)\n");
     let _ = writeln!(
         md,
-        "- **Config:** `time_limit={}s`, `threads={}`, `jobs={}`, `seed={}`, `gls={}`, `periodic={}`, `bailout={}`, `sep_safe=1.005`, `delta_wall=0.002`",
+        "- **Config:** `time_limit={}s`, `threads={}`, `jobs={}`, `seed={}`, `gls={}`, `periodic={}`, `multilevel={}`, `relax={}`, `bailout={}`, `sep_safe=1.005`, `delta_wall=0.002`",
         cfg.time_limit.as_secs_f64(),
         cfg.threads,
         jobs,
         cfg.seed,
         cfg.enable_gls,
         cfg.enable_periodic,
+        cfg.enable_multilevel,
+        cfg.enable_relax,
         cfg.enable_early_bailout
     );
     let _ = writeln!(
@@ -739,13 +874,14 @@ fn write_md_report(
         "- **CheckerF64 pass:** **{pass_cnt} / {total}** (0 WA = {}) | **Max total_t:** `{max_tot_t:.2}s`",
         pass_cnt == total
     );
+    let ((_, lbl1), (_, lbl2), lbl_final) = time_checkpoint_labels(cfg.time_limit);
     let _ = writeln!(
         md,
-        "- **Total sets:** `n_UB_eff={sum_n_ub_eff}` | `n_LBF={sum_n_lbf}` | `n_20s={sum_n_20}` | `n_60s={sum_n_60}` | **`n_110s={sum_n_110}`**"
+        "- **Total sets:** `n_UB_eff={sum_n_ub_eff}` | `n_LBF={sum_n_lbf}` | `{lbl1}={sum_n_20}` | `{lbl2}={sum_n_60}` | **`{lbl_final}={sum_n_110}`**"
     );
     let _ = writeln!(
         md,
-        "- **UB milestones (`n_110s`):** exact `n_UB_eff`: **{hit_ub_eff}/{total}**, within `n_UB_eff - 1`: **{hit_ub_m1}/{total}**"
+        "- **UB milestones (`{lbl_final}`):** exact `n_UB_eff`: **{hit_ub_eff}/{total}**, within `n_UB_eff - 1`: **{hit_ub_m1}/{total}**"
     );
     let _ = writeln!(
         md,
@@ -846,7 +982,7 @@ fn write_md_report(
         let _ = writeln!(md);
         let _ = writeln!(
             md,
-            "| File | Types | Pcs/Set | `n_UB` | `n_UB_eff` | `n_LBF` | `n_20s` | `n_60s` | `n_110s` | `best_t(s)` | `total_t(s)` | `util(%)` | `WA(mm²)` | `min_gap(mm)` | `OK` |"
+            "| File | Types | Pcs/Set | `n_UB` | `n_UB_eff` | `n_LBF` | `{lbl1}` | `{lbl2}` | `{lbl_final}` | `best_t(s)` | `total_t(s)` | `util(%)` | `WA(mm²)` | `min_gap(mm)` | `OK` |"
         );
         let _ = writeln!(
             md,
@@ -1005,7 +1141,7 @@ fn run_benchmark_manifest(
         .map(|opt| opt.clone().expect("all files processed"))
         .collect();
 
-    write_csv_report(out_csv, &final_results)?;
+    write_csv_report(out_csv, &final_results, cfg)?;
     write_md_report(out_md, &final_results, compare_map.as_ref(), cfg, jobs)?;
     eprintln!(
         "Benchmark complete. Wrote {} and {}",

@@ -5,7 +5,7 @@
 //! rollback, exact rigid-POI large-pair swap disruption, and cooperative multi-thread sweeps.
 
 use std::f32::consts::PI;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,9 @@ use crate::model::SolutionOutput;
 use crate::preprocess::PreprocessedProblem;
 use crate::solver::constructive::{
     PieceOrientCache, RotationPolicy, export_and_verify_case_a, rotated_bbox_fast,
-    translation_bounds,
+    ruin_recreate_near_target, translation_bounds,
 };
+use crate::solver::relax::{RelaxMode, relax_problem_in_place};
 use crate::solver::rng::{FastRng, FxBuildHasher, FxHashMap};
 
 const TWO_PI: f32 = 2.0 * PI;
@@ -44,14 +45,21 @@ pub(crate) fn trace_enabled() -> bool {
 pub struct GlobalLevelProgress {
     start: Instant,
     l_target: f32,
+    init_w: f32,
+    level_budget_ms: u64,
     enable_bailout: bool,
     best_w_bits: AtomicU32,
+    imprv_anchor_w_bits: AtomicU32,
     last_imprv_ms: AtomicU64,
+    min_loss_bits: AtomicU32,
+    last_loss_imprv_ms: AtomicU64,
     bail_flag: AtomicBool,
+    best_sol: Mutex<Option<(f32, SPSolution)>>,
+    history: Mutex<Vec<(u64, f32)>>,
 }
 
 impl GlobalLevelProgress {
-    pub fn new(l_target: f32, init_w: f32, enable_bailout: bool) -> Self {
+    pub fn new(l_target: f32, init_w: f32, level_budget_ms: u64, enable_bailout: bool) -> Self {
         let safe_w = if init_w.is_finite() {
             init_w
         } else {
@@ -60,10 +68,67 @@ impl GlobalLevelProgress {
         Self {
             start: Instant::now(),
             l_target,
+            init_w: safe_w,
+            level_budget_ms,
             enable_bailout,
             best_w_bits: AtomicU32::new(safe_w.to_bits()),
+            imprv_anchor_w_bits: AtomicU32::new(safe_w.to_bits()),
             last_imprv_ms: AtomicU64::new(0),
+            min_loss_bits: AtomicU32::new(f32::INFINITY.to_bits()),
+            last_loss_imprv_ms: AtomicU64::new(0),
             bail_flag: AtomicBool::new(false),
+            best_sol: Mutex::new(None),
+            history: Mutex::new(vec![(0, safe_w)]),
+        }
+    }
+
+    pub fn report_solution(&self, w: f32, sol: &SPSolution) {
+        self.report_width(w);
+        if !w.is_finite() {
+            return;
+        }
+        let mut guard = self.best_sol.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.as_ref().is_none_or(|(bw, _)| w < *bw - 0.05) {
+            *guard = Some((w, sol.clone()));
+        }
+    }
+
+    pub fn global_best_solution(&self) -> Option<(f32, SPSolution)> {
+        let guard = self.best_sol.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clone()
+    }
+
+    pub fn report_infeas_loss(&self, w_attempt: f32, loss: f32) {
+        if !(loss > 0.0 && loss.is_finite()) {
+            return;
+        }
+        let best_w = f32::from_bits(self.best_w_bits.load(Ordering::Relaxed));
+        let rem_gap = (best_w - self.l_target).max(0.0);
+        let min_step_for_loss = (0.12 * rem_gap).clamp(0.45, 3.5).min(rem_gap);
+        if w_attempt > best_w - min_step_for_loss + 1e-3 {
+            return;
+        }
+        let mut cur_bits = self.min_loss_bits.load(Ordering::Acquire);
+        loop {
+            let prev_loss = f32::from_bits(cur_bits);
+            if loss >= prev_loss {
+                break;
+            }
+            match self.min_loss_bits.compare_exchange_weak(
+                cur_bits,
+                loss.to_bits(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if !prev_loss.is_finite() || loss <= prev_loss * 0.85 {
+                        self.last_loss_imprv_ms
+                            .fetch_max(self.start.elapsed().as_millis() as u64, Ordering::AcqRel);
+                    }
+                    break;
+                }
+                Err(actual) => cur_bits = actual,
+            }
         }
     }
 
@@ -84,9 +149,47 @@ impl GlobalLevelProgress {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    if w <= prev_w * 0.9985 || w <= self.l_target {
-                        self.last_imprv_ms
-                            .fetch_max(self.start.elapsed().as_millis() as u64, Ordering::AcqRel);
+                    let now_ms = self.start.elapsed().as_millis() as u64;
+                    let base_min = (0.00035 * self.l_target).max(2.0);
+                    let mut anc_bits = self.imprv_anchor_w_bits.load(Ordering::Acquire);
+                    loop {
+                        let anchor_w = f32::from_bits(anc_bits);
+                        let rem_anchor = (anchor_w - self.l_target).max(0.0);
+                        let eff_min_imprv = base_min.min((0.25 * rem_anchor).max(0.20));
+                        if !(prev_w >= self.l_target * 1.8
+                            || w <= anchor_w - eff_min_imprv
+                            || w <= self.l_target)
+                        {
+                            break;
+                        }
+                        if w >= anchor_w {
+                            break;
+                        }
+                        match self.imprv_anchor_w_bits.compare_exchange_weak(
+                            anc_bits,
+                            w.to_bits(),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => {
+                                self.last_imprv_ms.fetch_max(now_ms, Ordering::AcqRel);
+                                self.min_loss_bits
+                                    .store(f32::INFINITY.to_bits(), Ordering::Release);
+                                self.last_loss_imprv_ms.fetch_max(now_ms, Ordering::AcqRel);
+                                break;
+                            }
+                            Err(actual) => anc_bits = actual,
+                        }
+                    }
+                    let hist_min = base_min.min((0.25 * (w - self.l_target).max(0.0)).max(0.20));
+                    let mut hist = self.history.lock().unwrap_or_else(|p| p.into_inner());
+                    if prev_w >= self.l_target * 1.8 && hist.len() == 1 {
+                        hist[0] = (now_ms, w);
+                    } else if hist
+                        .last()
+                        .is_none_or(|&(lt, lw)| now_ms >= lt + 1000 || w <= lw - hist_min)
+                    {
+                        hist.push((now_ms, w));
                     }
                     break;
                 }
@@ -96,8 +199,31 @@ impl GlobalLevelProgress {
     }
 
     #[inline]
+    pub fn last_imprv_ms(&self) -> u64 {
+        self.last_imprv_ms.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn last_loss_imprv_ms(&self) -> u64 {
+        self.last_loss_imprv_ms.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn is_bailed(&self) -> bool {
         self.bail_flag.load(Ordering::Acquire)
+    }
+
+    fn recent_velocity(&self, elapsed_ms: u64, best_w: f32, window_ms: u64) -> f32 {
+        let hist = self.history.lock().unwrap_or_else(|p| p.into_inner());
+        let cutoff_ms = elapsed_ms.saturating_sub(window_ms);
+        let &(t0, w0) = hist
+            .iter()
+            .rev()
+            .find(|&&(t, _)| t <= cutoff_ms)
+            .or_else(|| hist.first())
+            .unwrap_or(&(0, self.init_w));
+        let dt_s = ((elapsed_ms.saturating_sub(t0)) as f32 / 1000.0).max(3.0);
+        ((w0 - best_w).max(0.0)) / dt_s
     }
 
     pub fn should_stop(&self, solved_flag: &AtomicBool) -> bool {
@@ -108,20 +234,160 @@ impl GlobalLevelProgress {
             return false;
         }
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
+        if elapsed_ms < 2_400 {
+            return false;
+        }
         let last_ms = self.last_imprv_ms.load(Ordering::Acquire);
         let stall_ms = elapsed_ms.saturating_sub(last_ms);
+        if stall_ms < 2_000 {
+            return false;
+        }
+        let last_l_ms = self.last_loss_imprv_ms.load(Ordering::Acquire).max(last_ms);
+        let loss_stall_ms = elapsed_ms.saturating_sub(last_l_ms);
         let best_w = f32::from_bits(self.best_w_bits.load(Ordering::Acquire));
         let ratio = best_w / self.l_target;
-        if ratio > 1.018
-            && ((elapsed_ms >= 18_000 && stall_ms >= 10_000 && ratio > 1.09)
-                || (elapsed_ms >= 32_000 && stall_ms >= 18_000 && ratio > 1.045)
-                || (elapsed_ms >= 55_000 && stall_ms >= 30_000 && ratio > 1.018))
-        {
+        let rem_gap = (best_w - self.l_target).max(0.0);
+        let rem_s = (self.level_budget_ms.saturating_sub(elapsed_ms)) as f32 / 1000.0;
+
+        // V4.0 Shape-Agnostic Online Trajectory Early-Stopper (BAIL-TRAJ):
+        // Uses ONLY dimensionless compression trajectory (elapsed, stall, loss_stall, ratio, velocity).
+        let mut vel_dbg = -1.0_f32;
+        let bail_zone: Option<&'static str> = if ratio > 1.095 {
+            if last_ms == 0 && elapsed_ms >= 2_400 && loss_stall_ms >= 2_000 {
+                Some("Z0-HOPELESS")
+            } else if elapsed_ms >= 4_800 && stall_ms >= 3_400 && loss_stall_ms >= 2_600 {
+                Some("Z1-STALL")
+            } else if elapsed_ms >= 6_500 {
+                let v = self.recent_velocity(elapsed_ms, best_w, 5_000);
+                vel_dbg = v;
+                if v < 10.0 {
+                    Some("Z1-VEL")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if ratio > 1.075 {
+            if last_ms == 0 && elapsed_ms >= 3_400 && loss_stall_ms >= 2_600 {
+                Some("Z1-FLAT")
+            } else if elapsed_ms >= 5_200 && stall_ms >= 3_800 && loss_stall_ms >= 3_000 {
+                Some("Z1-STALL")
+            } else if elapsed_ms >= 7_200 {
+                let v = self.recent_velocity(elapsed_ms, best_w, 5_000);
+                vel_dbg = v;
+                if v < 10.0 {
+                    Some("Z1-VEL")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if ratio > 1.036 {
+            if last_ms == 0 && elapsed_ms >= 5_000 && loss_stall_ms >= 3_600 {
+                Some("Z2-FLAT")
+            } else if elapsed_ms >= 8_200 && stall_ms >= 5_200 && loss_stall_ms >= 4_000 {
+                Some("Z2-STALL")
+            } else if elapsed_ms >= 10_500 && stall_ms >= 3_800 {
+                let v = self.recent_velocity(elapsed_ms, best_w, 7_000);
+                vel_dbg = v;
+                if v < 5.0 && rem_gap > (2.5 * v * rem_s.min(9.0)) {
+                    Some("Z2-VEL")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if ratio > 1.008 {
+            if last_ms == 0 {
+                let (min_e, min_l, hard_e) = if rem_gap > 90.0 {
+                    (6_500, 4_500, 13_000)
+                } else {
+                    (8_500, 5_500, 14_500)
+                };
+                if elapsed_ms >= min_e && (loss_stall_ms >= min_l || elapsed_ms >= hard_e) {
+                    Some("Z3-FLAT")
+                } else {
+                    None
+                }
+            } else {
+                let overall_v =
+                    ((self.init_w - best_w).max(0.0)) / ((elapsed_ms as f32 / 1000.0).max(1.0));
+                if rem_gap > 110.0
+                    && elapsed_ms >= 11_500
+                    && stall_ms >= 9_000
+                    && (loss_stall_ms >= 6_500 || stall_ms >= 12_500)
+                    && self.recent_velocity(elapsed_ms, best_w, 8_000) < 1.2
+                {
+                    vel_dbg = self.recent_velocity(elapsed_ms, best_w, 8_000);
+                    Some("Z3-HIGH-JAM")
+                } else if elapsed_ms >= 28_000
+                    && stall_ms >= 10_500
+                    && (loss_stall_ms >= 7_000 || stall_ms >= 14_500)
+                    && overall_v < 2.0
+                {
+                    let v16 = self.recent_velocity(elapsed_ms, best_w, 16_000);
+                    vel_dbg = v16;
+                    if v16 < 0.75 && rem_gap > (2.6 * v16.max(0.20) * rem_s.min(24.0)) {
+                        Some("Z3-ETA")
+                    } else if stall_ms >= 12_000
+                        && self.recent_velocity(elapsed_ms, best_w, 8_000) < 1.2
+                    {
+                        vel_dbg = self.recent_velocity(elapsed_ms, best_w, 8_000);
+                        Some("Z3-JAM")
+                    } else {
+                        None
+                    }
+                } else if elapsed_ms >= 18_000
+                    && stall_ms >= 12_000
+                    && (loss_stall_ms >= 8_500 || (overall_v < 2.5 && stall_ms >= 17_000))
+                {
+                    let v8 = self.recent_velocity(elapsed_ms, best_w, 8_000);
+                    vel_dbg = v8;
+                    if v8 < 1.2 {
+                        Some("Z3-JAM")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else if ratio > 1.000 {
+            let (min_e, min_s, min_l, hard_s, max_v) = if rem_gap <= 21.0 {
+                (58_000, 28_000, 18_000, 38_000, 0.25_f32)
+            } else if rem_gap <= 30.0 {
+                (35_000, 16_500, 11_000, 22_000, 0.35_f32)
+            } else {
+                (22_000, 13_500, 9_500, 19_500, 0.45_f32)
+            };
+            if elapsed_ms >= min_e
+                && stall_ms >= min_s
+                && (loss_stall_ms >= min_l || stall_ms >= hard_s)
+            {
+                let v = self.recent_velocity(elapsed_ms, best_w, 10_000);
+                vel_dbg = v;
+                if v < max_v {
+                    Some("Z4-RAZOR")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(kind) = bail_zone {
             if !self.bail_flag.swap(true, Ordering::AcqRel) && trace_enabled() {
                 eprintln!(
-                    "[BAIL] elapsed={:.1}s stall={:.1}s best_w={best_w:.1} (ratio={ratio:.4})",
+                    "[BAIL-{kind}] elapsed={:.1}s stall={:.1}s lstall={:.1}s best_w={best_w:.1} gap={rem_gap:.1} vel={vel_dbg:.2}",
                     elapsed_ms as f64 / 1000.0,
-                    stall_ms as f64 / 1000.0
+                    stall_ms as f64 / 1000.0,
+                    loss_stall_ms as f64 / 1000.0,
                 );
             }
             return true;
@@ -135,28 +401,113 @@ pub struct PoleSoA {
     pub x: Vec<f32>,
     pub y: Vec<f32>,
     pub r: Vec<f32>,
+    pub len: usize,
     pub ch_sqrt: f32,
     pub diam: f32,
 }
 
 impl PoleSoA {
     #[inline]
+    pub fn from_raw(mut x: Vec<f32>, mut y: Vec<f32>, mut r: Vec<f32>, ch_sqrt: f32, diam: f32) -> Self {
+        let len = x.len().min(y.len()).min(r.len());
+        x.truncate(len);
+        y.truncate(len);
+        r.truncate(len);
+        let padded = (len + 3) & !3;
+        x.resize(padded, 0.0);
+        y.resize(padded, 0.0);
+        r.resize(padded, 0.0);
+        Self {
+            x,
+            y,
+            r,
+            len,
+            ch_sqrt,
+            diam,
+        }
+    }
+
+    #[inline]
     pub fn load_from_poly(&mut self, poly: &SPolygon) {
         let poles = &poly.surrogate().poles;
+        self.len = poles.len();
+        let padded = (self.len + 3) & !3;
         self.x.clear();
         self.y.clear();
         self.r.clear();
+        self.x.reserve(padded);
+        self.y.reserve(padded);
+        self.r.reserve(padded);
         for p in poles {
             self.x.push(p.center.0);
             self.y.push(p.center.1);
             self.r.push(p.radius);
         }
+        self.x.resize(padded, 0.0);
+        self.y.resize(padded, 0.0);
+        self.r.resize(padded, 0.0);
         self.ch_sqrt = poly.surrogate().convex_hull_area.sqrt();
         self.diam = poly.diameter();
     }
 }
 
-/// Bounded C1-smooth hyperbolic pole overlap proxy in SoA layout with early abort.
+/// Portable scalar reference for bounded C1-smooth hyperbolic pole overlap proxy in SoA layout.
+#[inline]
+pub fn pair_overlap_penalty_bounded_scalar(
+    a: &PoleSoA,
+    b: &PoleSoA,
+    max_pair_loss: f32,
+) -> Option<f32> {
+    if max_pair_loss <= 0.0 {
+        return None;
+    }
+    let shape_pen = (a.ch_sqrt * b.ch_sqrt).sqrt();
+    let eps = a.diam.max(b.diam) * 0.01;
+    let eps2 = eps * eps;
+    let two_eps = 2.0 * eps;
+
+    let max_raw = if max_pair_loss.is_finite() {
+        let q = max_pair_loss / shape_pen;
+        let raw_lim = (q * q - eps2) / PI;
+        if raw_lim <= 0.0 {
+            return None;
+        }
+        raw_lim
+    } else {
+        f32::INFINITY
+    };
+
+    let b_len = b.len.min(b.x.len()).min(b.y.len()).min(b.r.len());
+    let a_len = a.len.min(a.x.len()).min(a.y.len()).min(a.r.len());
+    let mut raw = 0.0_f32;
+    for i in 0..a_len {
+        let ax = a.x[i];
+        let ay = a.y[i];
+        let ra = a.r[i];
+
+        for j in 0..b_len {
+            let dx = ax - b.x[j];
+            let dy = ay - b.y[j];
+            let rb = b.r[j];
+            let pd = (ra + rb) - (dx * dx + dy * dy).sqrt();
+            let pd_smooth = if pd >= eps {
+                pd
+            } else {
+                eps2 / (-pd + two_eps)
+            };
+            raw += pd_smooth * ra.min(rb);
+        }
+
+        if raw > max_raw {
+            return None;
+        }
+    }
+
+    let overlap_proxy = (PI * raw + eps2).max(eps2);
+    Some(overlap_proxy.sqrt() * shape_pen)
+}
+
+/// Bounded C1-smooth hyperbolic pole overlap proxy in padded-to-4 SoA layout with 4-wide hardware SIMD.
 #[inline]
 pub fn pair_overlap_penalty_bounded(
     a: &PoleSoA,
@@ -182,56 +533,151 @@ pub fn pair_overlap_penalty_bounded(
         f32::INFINITY
     };
 
-    let bx_chunks = b.x.chunks_exact(4);
-    let by_chunks = b.y.chunks_exact(4);
-    let br_chunks = b.r.chunks_exact(4);
-    let bx_rem = bx_chunks.remainder();
-    let by_rem = by_chunks.remainder();
-    let br_rem = br_chunks.remainder();
-
-    let mut raw = 0.0_f32;
-    for i in 0..a.x.len() {
-        let ax = a.x[i];
-        let ay = a.y[i];
-        let ra = a.r[i];
-
-        for ((bx4, by4), br4) in bx_chunks.clone().zip(by_chunks.clone()).zip(br_chunks.clone()) {
-            let mut acc4 = 0.0_f32;
-            for k in 0..4 {
-                let dx = ax - bx4[k];
-                let dy = ay - by4[k];
-                let rb = br4[k];
-                let pd = (ra + rb) - (dx * dx + dy * dy).sqrt();
-                let pd_smooth = if pd >= eps {
-                    pd
-                } else {
-                    eps2 / (-pd + two_eps)
-                };
-                acc4 += pd_smooth * ra.min(rb);
-            }
-            raw += acc4;
-        }
-
-        for k in 0..bx_rem.len() {
-            let dx = ax - bx_rem[k];
-            let dy = ay - by_rem[k];
-            let rb = br_rem[k];
-            let pd = (ra + rb) - (dx * dx + dy * dy).sqrt();
-            let pd_smooth = if pd >= eps {
-                pd
-            } else {
-                eps2 / (-pd + two_eps)
-            };
-            raw += pd_smooth * ra.min(rb);
-        }
-
-        if raw > max_raw {
-            return None;
-        }
+    let a_len = a.len.min(a.x.len()).min(a.y.len()).min(a.r.len());
+    let b_cap = b.x.len().min(b.y.len()).min(b.r.len());
+    if a_len == 0 || b.len == 0 || b_cap == 0 {
+        let overlap_proxy = eps2;
+        return Some(overlap_proxy.sqrt() * shape_pen);
     }
 
-    let overlap_proxy = (PI * raw + eps2).max(eps2);
-    Some(overlap_proxy.sqrt() * shape_pen)
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let b_vec_len = b_cap & !3;
+        let b_rem_end = b.len.min(b_cap);
+        let mut raw = 0.0_f32;
+        // SAFETY: NEON is mandatory on aarch64; `j + 4 <= b_vec_len <= b.{x,y,r}.len()`.
+        unsafe {
+            let eps_v = vdupq_n_f32(eps);
+            let eps2_v = vdupq_n_f32(eps2);
+            let two_eps_v = vdupq_n_f32(two_eps);
+            let bx_ptr = b.x.as_ptr();
+            let by_ptr = b.y.as_ptr();
+            let br_ptr = b.r.as_ptr();
+
+            for i in 0..a_len {
+                let ax = *a.x.get_unchecked(i);
+                let ay = *a.y.get_unchecked(i);
+                let ra = *a.r.get_unchecked(i);
+                let ax_v = vdupq_n_f32(ax);
+                let ay_v = vdupq_n_f32(ay);
+                let ra_v = vdupq_n_f32(ra);
+                let mut acc_v = vdupq_n_f32(0.0);
+
+                let mut j = 0usize;
+                while j < b_vec_len {
+                    let bx_v = vld1q_f32(bx_ptr.add(j));
+                    let by_v = vld1q_f32(by_ptr.add(j));
+                    let rb_v = vld1q_f32(br_ptr.add(j));
+                    let dx = vsubq_f32(ax_v, bx_v);
+                    let dy = vsubq_f32(ay_v, by_v);
+                    let d2 = vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy));
+                    let dist = vsqrtq_f32(d2);
+                    let pd = vsubq_f32(vaddq_f32(ra_v, rb_v), dist);
+                    let hyp = vdivq_f32(eps2_v, vsubq_f32(two_eps_v, pd));
+                    let pd_smooth = vbslq_f32(vcgeq_f32(pd, eps_v), pd, hyp);
+                    let min_r = vminq_f32(ra_v, rb_v);
+                    acc_v = vaddq_f32(acc_v, vmulq_f32(pd_smooth, min_r));
+                    j += 4;
+                }
+                raw += vaddvq_f32(acc_v);
+
+                while j < b_rem_end {
+                    let dx = ax - *bx_ptr.add(j);
+                    let dy = ay - *by_ptr.add(j);
+                    let rb = *br_ptr.add(j);
+                    let pd = (ra + rb) - (dx * dx + dy * dy).sqrt();
+                    let pd_smooth = if pd >= eps {
+                        pd
+                    } else {
+                        eps2 / (-pd + two_eps)
+                    };
+                    raw += pd_smooth * ra.min(rb);
+                    j += 1;
+                }
+
+                if raw > max_raw {
+                    return None;
+                }
+            }
+        }
+        let overlap_proxy = (PI * raw + eps2).max(eps2);
+        return Some(overlap_proxy.sqrt() * shape_pen);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        let b_vec_len = b_cap & !3;
+        let b_rem_end = b.len.min(b_cap);
+        let mut raw = 0.0_f32;
+        // SAFETY: SSE2 is mandatory on x86_64; `j + 4 <= b_vec_len <= b.{x,y,r}.len()`.
+        unsafe {
+            let eps_v = _mm_set1_ps(eps);
+            let eps2_v = _mm_set1_ps(eps2);
+            let two_eps_v = _mm_set1_ps(two_eps);
+            let bx_ptr = b.x.as_ptr();
+            let by_ptr = b.y.as_ptr();
+            let br_ptr = b.r.as_ptr();
+
+            for i in 0..a_len {
+                let ax = *a.x.get_unchecked(i);
+                let ay = *a.y.get_unchecked(i);
+                let ra = *a.r.get_unchecked(i);
+                let ax_v = _mm_set1_ps(ax);
+                let ay_v = _mm_set1_ps(ay);
+                let ra_v = _mm_set1_ps(ra);
+                let mut acc_v = _mm_setzero_ps();
+
+                let mut j = 0usize;
+                while j < b_vec_len {
+                    let bx_v = _mm_loadu_ps(bx_ptr.add(j));
+                    let by_v = _mm_loadu_ps(by_ptr.add(j));
+                    let rb_v = _mm_loadu_ps(br_ptr.add(j));
+                    let dx = _mm_sub_ps(ax_v, bx_v);
+                    let dy = _mm_sub_ps(ay_v, by_v);
+                    let d2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
+                    let dist = _mm_sqrt_ps(d2);
+                    let pd = _mm_sub_ps(_mm_add_ps(ra_v, rb_v), dist);
+                    let hyp = _mm_div_ps(eps2_v, _mm_sub_ps(two_eps_v, pd));
+                    let mask = _mm_cmpge_ps(pd, eps_v);
+                    let pd_smooth = _mm_or_ps(_mm_and_ps(mask, pd), _mm_andnot_ps(mask, hyp));
+                    let min_r = _mm_min_ps(ra_v, rb_v);
+                    acc_v = _mm_add_ps(acc_v, _mm_mul_ps(pd_smooth, min_r));
+                    j += 4;
+                }
+                let hi = _mm_movehl_ps(acc_v, acc_v);
+                let sum2 = _mm_add_ps(acc_v, hi);
+                let shuf = _mm_shuffle_ps::<1>(sum2, sum2);
+                raw += _mm_cvtss_f32(_mm_add_ss(sum2, shuf));
+
+                while j < b_rem_end {
+                    let dx = ax - *bx_ptr.add(j);
+                    let dy = ay - *by_ptr.add(j);
+                    let rb = *br_ptr.add(j);
+                    let pd = (ra + rb) - (dx * dx + dy * dy).sqrt();
+                    let pd_smooth = if pd >= eps {
+                        pd
+                    } else {
+                        eps2 / (-pd + two_eps)
+                    };
+                    raw += pd_smooth * ra.min(rb);
+                    j += 1;
+                }
+
+                if raw > max_raw {
+                    return None;
+                }
+            }
+        }
+        let overlap_proxy = (PI * raw + eps2).max(eps2);
+        return Some(overlap_proxy.sqrt() * shape_pen);
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        pair_overlap_penalty_bounded_scalar(a, b, max_pair_loss)
+    }
 }
 
 /// C1-smooth hyperbolic pole overlap proxy scaled by geometric mean of convex hull sizes.
@@ -409,11 +855,12 @@ impl GlsWeights {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct TrackerSnapshot {
     pk_of_id: Vec<PItemKey>,
     type_of_id: Vec<usize>,
-    colliders: Vec<Vec<(usize, f32)>>,
+    col_offsets: Vec<usize>,
+    col_data: Vec<(usize, f32)>,
     cont_loss: Vec<f32>,
     item_pair_loss: Vec<f32>,
     total_loss: f32,
@@ -433,7 +880,9 @@ pub struct CollisionTracker {
     pub total_loss: f32,
     pub n_active_collisions: usize,
     placed_soa: Vec<PoleSoA>,
+    placed_bbox: Vec<Rect>,
     scratch_soa: PoleSoA,
+    pub cavity_boxes: Vec<Rect>,
     collector: BasicHazardCollector,
     scratch_polys: Vec<SPolygon>,
 }
@@ -441,9 +890,15 @@ pub struct CollisionTracker {
 impl CollisionTracker {
     pub fn from_problem(prob: &SPProblem, n_types: usize) -> Self {
         let n = prob.n_placed_items();
-        let scratch_polys = (0..n_types)
+        let scratch_polys: Vec<SPolygon> = (0..n_types)
             .map(|t| prob.instance().item(t).shape_cd().as_ref().clone())
             .collect();
+        let zero_rect = Rect {
+            x_min: 0.0,
+            y_min: 0.0,
+            x_max: 0.0,
+            y_max: 0.0,
+        };
         let mut tracker = Self {
             n,
             pk_of_id: Vec::with_capacity(n),
@@ -456,7 +911,9 @@ impl CollisionTracker {
             total_loss: 0.0,
             n_active_collisions: 0,
             placed_soa: vec![PoleSoA::default(); n],
+            placed_bbox: vec![zero_rect; n],
             scratch_soa: PoleSoA::default(),
+            cavity_boxes: Vec::with_capacity(24),
             collector: BasicHazardCollector::with_capacity(24),
             scratch_polys,
         };
@@ -464,9 +921,130 @@ impl CollisionTracker {
         tracker
     }
 
+    pub fn refresh_cavity_boxes(&mut self, area_by_type: &[f32], l_cur: f32, w_jagua: f32) {
+        self.cavity_boxes.clear();
+        if self.n < 4 || l_cur <= 1.0 || w_jagua <= 1.0 {
+            return;
+        }
+        const NX: usize = 30;
+        const NY: usize = 8;
+        const CELLS: usize = NX * NY;
+        let mut occ = [0.0_f32; CELLS];
+        let cell_w = l_cur / (NX as f32);
+        let cell_h = w_jagua / (NY as f32);
+        for id in 0..self.n {
+            let bb = self.placed_bbox[id];
+            if bb.x_max <= 0.0 || bb.x_min >= l_cur || bb.y_max <= 0.0 || bb.y_min >= w_jagua {
+                continue;
+            }
+            let ix0 = ((bb.x_min / cell_w).floor() as isize).clamp(0, (NX - 1) as isize) as usize;
+            let ix1 = ((bb.x_max / cell_w).floor() as isize).clamp(0, (NX - 1) as isize) as usize;
+            let iy0 = ((bb.y_min / cell_h).floor() as isize).clamp(0, (NY - 1) as isize) as usize;
+            let iy1 = ((bb.y_max / cell_h).floor() as isize).clamp(0, (NY - 1) as isize) as usize;
+            let cnt = ((ix1 - ix0 + 1) * (iy1 - iy0 + 1)).max(1) as f32;
+            let share = area_by_type[self.type_of_id[id]] / cnt;
+            for iy in iy0..=iy1 {
+                let row = iy * NX;
+                for ix in ix0..=ix1 {
+                    occ[row + ix] += share;
+                }
+            }
+        }
+        let mut order: [usize; CELLS] = std::array::from_fn(|i| i);
+        order.select_nth_unstable_by(20, |&a, &b| occ[a].total_cmp(&occ[b]));
+        let pad_x = 0.35 * cell_w;
+        let pad_y = 0.35 * cell_h;
+        for &ci in &order[..20] {
+            let ix = (ci % NX) as f32;
+            let iy = (ci / NX) as f32;
+            self.cavity_boxes.push(Rect {
+                x_min: (ix * cell_w - pad_x).max(0.0),
+                x_max: ((ix + 1.0) * cell_w + pad_x).min(l_cur),
+                y_min: (iy * cell_h - pad_y).max(0.0),
+                y_max: ((iy + 1.0) * cell_h + pad_y).min(w_jagua),
+            });
+        }
+    }
+
     #[inline]
     pub fn is_separated(&self) -> bool {
         self.n_active_collisions == 0
+    }
+
+    #[inline]
+    pub fn placed_soa_of(&self, id: usize) -> &PoleSoA {
+        &self.placed_soa[id]
+    }
+
+    /// Updates changed item poses in-place while preserving `id` indices (keeps `GlsWeights` aligned).
+    pub fn batch_update_poses(&mut self, prob: &mut SPProblem, new_dts: &[DTransformation]) {
+        debug_assert_eq!(new_dts.len(), self.n);
+        for id in 0..self.n {
+            let old_pk = self.pk_of_id[id];
+            let cur_dt = prob.layout().placed_items()[old_pk].d_transf();
+            if cur_dt != new_dts[id] {
+                self.id_of_pk.remove(&old_pk);
+                prob.remove_item(old_pk);
+                let new_pk = prob.place_item(SPPlacement {
+                    item_idx: self.type_of_id[id],
+                    d_transf: new_dts[id],
+                });
+                self.pk_of_id[id] = new_pk;
+                self.id_of_pk.insert(new_pk, id);
+            }
+        }
+
+        let layout = prob.layout();
+        let cde = layout.cde();
+        let cbox = cde.bbox();
+        for id in 0..self.n {
+            let pk = self.pk_of_id[id];
+            let sh = layout.placed_items()[pk].shape();
+            self.placed_soa[id].load_from_poly(sh);
+            self.placed_bbox[id] = sh.bbox();
+        }
+        self.refresh_hkeys_linear(cde);
+
+        for list in &mut self.colliders {
+            list.clear();
+        }
+        self.cont_loss.fill(0.0);
+        self.item_pair_loss.fill(0.0);
+        self.total_loss = 0.0;
+        self.n_active_collisions = 0;
+
+        for id in 0..self.n {
+            let pk = self.pk_of_id[id];
+            let shape = layout.placed_items()[pk].shape();
+            let hkey = self.hkey_of_id[id];
+            self.collector.clear();
+            cde.collect_poly_collisions(shape, &hkey, &mut self.collector);
+            for (_, entity) in self.collector.iter() {
+                match *entity {
+                    BasicHazardEntity::PlacedItem { pk: other_pk, .. } => {
+                        if let Some(&j) = self.id_of_pk.get(&other_pk)
+                            && id < j
+                        {
+                            let other_shape = layout.placed_items()[other_pk].shape();
+                            let pen = pair_overlap_penalty(shape, other_shape);
+                            self.colliders[id].push((j, pen));
+                            self.colliders[j].push((id, pen));
+                            self.item_pair_loss[id] += pen;
+                            self.item_pair_loss[j] += pen;
+                            self.n_active_collisions += 1;
+                        }
+                    }
+                    _ => {
+                        if self.cont_loss[id] == 0.0 {
+                            let cl = container_overlap_penalty(shape, cbox);
+                            self.cont_loss[id] = cl;
+                            self.n_active_collisions += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.recompute_total_loss();
     }
 
     #[inline]
@@ -492,33 +1070,47 @@ impl CollisionTracker {
         }
     }
 
-    pub fn save_snapshot(&self) -> TrackerSnapshot {
-        TrackerSnapshot {
-            pk_of_id: self.pk_of_id.clone(),
-            type_of_id: self.type_of_id.clone(),
-            colliders: self.colliders.clone(),
-            cont_loss: self.cont_loss.clone(),
-            item_pair_loss: self.item_pair_loss.clone(),
-            total_loss: self.total_loss,
-            n_active_collisions: self.n_active_collisions,
+    pub fn save_snapshot_into(&self, dst: &mut TrackerSnapshot) {
+        dst.pk_of_id.clone_from(&self.pk_of_id);
+        dst.type_of_id.clone_from(&self.type_of_id);
+        dst.col_offsets.clear();
+        dst.col_data.clear();
+        dst.col_offsets.reserve(self.colliders.len() + 1);
+        dst.col_offsets.push(0);
+        for list in &self.colliders {
+            dst.col_data.extend_from_slice(list);
+            dst.col_offsets.push(dst.col_data.len());
         }
+        dst.cont_loss.clone_from(&self.cont_loss);
+        dst.item_pair_loss.clone_from(&self.item_pair_loss);
+        dst.total_loss = self.total_loss;
+        dst.n_active_collisions = self.n_active_collisions;
+    }
+
+    pub fn save_snapshot(&self) -> TrackerSnapshot {
+        let mut snap = TrackerSnapshot::default();
+        self.save_snapshot_into(&mut snap);
+        snap
     }
 
     pub fn restore_snapshot_for_problem(&mut self, prob: &SPProblem, snap: &TrackerSnapshot) {
         let layout = prob.layout();
         self.id_of_pk.clear();
         for (id, &new_pk) in snap.pk_of_id.iter().enumerate() {
-            let changed =
-                self.pk_of_id.get(id).copied() != Some(new_pk) || self.placed_soa[id].x.is_empty();
             self.id_of_pk.insert(new_pk, id);
-            if changed {
-                self.placed_soa[id].load_from_poly(layout.placed_items()[new_pk].shape());
-            }
+            let sh = layout.placed_items()[new_pk].shape();
+            self.placed_soa[id].load_from_poly(sh);
+            self.placed_bbox[id] = sh.bbox();
         }
 
         self.pk_of_id.clone_from(&snap.pk_of_id);
         self.type_of_id.clone_from(&snap.type_of_id);
-        self.colliders.clone_from(&snap.colliders);
+        for id in 0..self.n {
+            let s = snap.col_offsets[id];
+            let e = snap.col_offsets[id + 1];
+            self.colliders[id].clear();
+            self.colliders[id].extend_from_slice(&snap.col_data[s..e]);
+        }
         self.cont_loss.clone_from(&snap.cont_loss);
         self.item_pair_loss.clone_from(&snap.item_pair_loss);
         self.n_active_collisions = snap.n_active_collisions;
@@ -543,7 +1135,9 @@ impl CollisionTracker {
             self.pk_of_id.push(pk);
             self.id_of_pk.insert(pk, id);
             self.type_of_id.push(pi.item().idx());
-            self.placed_soa[id].load_from_poly(pi.shape());
+            let sh = pi.shape();
+            self.placed_soa[id].load_from_poly(sh);
+            self.placed_bbox[id] = sh.bbox();
         }
         self.refresh_hkeys_linear(cde);
 
@@ -647,11 +1241,11 @@ impl CollisionTracker {
             ..
         } = self;
 
-        let scratch = &mut scratch_polys[type_idx];
+        let hkey_i = hkey_of_id[id];
         let transf = dt.compose();
+        let scratch = &mut scratch_polys[type_idx];
         scratch.transform_from(base_shape.as_ref(), &transf);
 
-        let hkey_i = hkey_of_id[id];
         let row = id * weights.n;
         collector.clear();
         let mut acc = 0.0_f32;
@@ -776,7 +1370,9 @@ impl CollisionTracker {
         let cde = layout.cde();
         let cbox = cde.bbox();
         let pi = &layout.placed_items()[new_pk];
-        self.placed_soa[id].load_from_poly(pi.shape());
+        let sh = pi.shape();
+        self.placed_soa[id].load_from_poly(sh);
+        self.placed_bbox[id] = sh.bbox();
         let new_hkey = cde
             .haz_key(&(new_pk, pi).into())
             .expect("newly placed item must exist in CDE");
@@ -888,7 +1484,7 @@ enum CdAxis {
 impl CdAxis {
     #[inline]
     fn random(rng: &mut FastRng, wiggle: bool) -> Self {
-        let idx = rng.range_usize(if wiggle { 6 } else { 4 });
+        let idx = rng.range_usize(if wiggle { 5 } else { 4 });
         match idx {
             0 => Self::Horiz,
             1 => Self::Vert,
@@ -994,7 +1590,7 @@ where
     (pos, cur_loss)
 }
 
-fn search_best_move_for_item(
+pub(crate) fn search_best_move_for_item(
     prob: &SPProblem,
     tracker: &mut CollisionTracker,
     weights: &GlsWeights,
@@ -1035,19 +1631,28 @@ fn search_best_move_for_item(
     let (focus_y_min, focus_y_max) = (cur_ty - pad_y, cur_ty + pad_y);
 
     // 1. Focussed sampling (25 samples).
+    let cur_theta = cur_dt.rotation();
+    let cur_flip_theta = (cur_theta + PI).rem_euclid(TWO_PI);
+    let cur_oblique = !is_circle && (cur_theta % std::f32::consts::FRAC_PI_2).min(std::f32::consts::FRAC_PI_2 - (cur_theta % std::f32::consts::FRAC_PI_2)) > 0.05;
     for _ in 0..25 {
         let (theta, rot_bbox) = if allow_cont_rot {
             let p = rng.next_f32();
-            if p < 0.4 {
-                let th = (cur_dt.rotation() + rng.normal_approx() * 0.35).rem_euclid(TWO_PI);
+            if p < 0.35 {
+                let th = if rng.next_f32() < 0.75 { cur_theta } else { cur_flip_theta };
                 (th, rotated_bbox_fast(base_shape.as_ref(), th))
-            } else if p < 0.7 {
-                let th = rng.range_f32(0.0, TWO_PI);
+            } else if p < 0.70 {
+                let th = (cur_theta + rng.normal_approx() * 0.10).rem_euclid(TWO_PI);
                 (th, rotated_bbox_fast(base_shape.as_ref(), th))
-            } else {
+            } else if p < 0.90 {
                 let ra = angs[rng.range_usize(angs.len())];
                 (ra.theta, ra.rot_bbox)
+            } else {
+                let th = rng.range_f32(0.0, TWO_PI);
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
             }
+        } else if cur_oblique && rng.next_f32() < 0.45 {
+            let th = if rng.next_f32() < 0.75 { cur_theta } else { cur_flip_theta };
+            (th, rotated_bbox_fast(base_shape.as_ref(), th))
         } else {
             let ra = angs[rng.range_usize(angs.len())];
             (ra.theta, ra.rot_bbox)
@@ -1072,10 +1677,26 @@ fn search_best_move_for_item(
         }
     }
 
-    // 2. Container-wide uniform sampling (50 samples).
-    for _ in 0..50 {
-        let (theta, rot_bbox) = if allow_cont_rot && rng.next_f32() < 0.5 {
-            let th = rng.range_f32(0.0, TWO_PI);
+    // 2. Container-wide sampling: 24 uniform + 26 Cavity-Guided samples targeting low-density voids.
+    let n_cav_boxes = tracker.cavity_boxes.len();
+    for s_idx in 0..50 {
+        let (theta, rot_bbox) = if allow_cont_rot {
+            let p = rng.next_f32();
+            if p < 0.35 {
+                let th = if rng.next_f32() < 0.5 { cur_theta } else { cur_flip_theta };
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
+            } else if p < 0.70 {
+                let ra = angs[rng.range_usize(angs.len())];
+                (ra.theta, ra.rot_bbox)
+            } else if p < 0.85 {
+                let th = (cur_theta + rng.normal_approx() * 0.12).rem_euclid(TWO_PI);
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
+            } else {
+                let th = rng.range_f32(0.0, TWO_PI);
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
+            }
+        } else if cur_oblique && rng.next_f32() < 0.35 {
+            let th = if rng.next_f32() < 0.5 { cur_theta } else { cur_flip_theta };
             (th, rotated_bbox_fast(base_shape.as_ref(), th))
         } else {
             let ra = angs[rng.range_usize(angs.len())];
@@ -1086,10 +1707,25 @@ fn search_best_move_for_item(
         else {
             continue;
         };
-        let dt = DTransformation::new(
-            theta,
-            (rng.range_f32(tx_min, tx_max), rng.range_f32(ty_min, ty_max)),
-        );
+        let (sx, sy) = if s_idx >= 24 && n_cav_boxes > 0 {
+            let cb = tracker.cavity_boxes[rng.range_usize(n_cav_boxes)];
+            let c_cx_lo = cb.x_min - 0.5 * (rot_bbox.x_min + rot_bbox.x_max);
+            let c_cx_hi = cb.x_max - 0.5 * (rot_bbox.x_min + rot_bbox.x_max);
+            let c_cy_lo = cb.y_min - 0.5 * (rot_bbox.y_min + rot_bbox.y_max);
+            let c_cy_hi = cb.y_max - 0.5 * (rot_bbox.y_min + rot_bbox.y_max);
+            let lo_x = c_cx_lo.max(tx_min);
+            let hi_x = c_cx_hi.min(tx_max);
+            let lo_y = c_cy_lo.max(ty_min);
+            let hi_y = c_cy_hi.min(ty_max);
+            if lo_x <= hi_x && lo_y <= hi_y {
+                (rng.range_f32(lo_x, hi_x), rng.range_f32(lo_y, hi_y))
+            } else {
+                (rng.range_f32(tx_min, tx_max), rng.range_f32(ty_min, ty_max))
+            }
+        } else {
+            (rng.range_f32(tx_min, tx_max), rng.range_f32(ty_min, ty_max))
+        };
+        let dt = DTransformation::new(theta, (sx, sy));
         if let Some(loss) =
             tracker.eval_candidate(prob, weights, id, dt, best_samples.upper_bound())
         {
@@ -1339,6 +1975,115 @@ pub fn disrupt_large_swap_rigid(
     }
 }
 
+/// Targeted Collision-Chain Kick: selects up to `max_kicks` highest weighted-overlap items
+/// and relocates each to the best of 24 cavity/local-jitter poses evaluated via `eval_candidate`.
+#[allow(clippy::too_many_arguments)]
+pub fn kick_hot_colliders_into_cavity(
+    prob: &mut SPProblem,
+    tracker: &mut CollisionTracker,
+    weights: &GlsWeights,
+    cache: &PieceOrientCache,
+    policy: RotationPolicy,
+    strip_w: f32,
+    strip_h: f32,
+    max_kicks: usize,
+    rng: &mut FastRng,
+) {
+    if max_kicks == 0 || tracker.n < 2 {
+        return;
+    }
+    tracker.refresh_cavity_boxes(&cache.area_by_type, strip_w, strip_h);
+    let mut scored: Vec<(usize, f32)> = (0..tracker.n)
+        .filter_map(|id| {
+            if tracker.cont_loss[id] <= 0.0 && tracker.colliders[id].is_empty() {
+                return None;
+            }
+            let mut w_score = weights.cont_w[id] * tracker.cont_loss[id];
+            let row = id * weights.n;
+            for &(j, pen) in &tracker.colliders[id] {
+                w_score += weights.pair_w[row + j] * pen;
+            }
+            if w_score > 0.0 && w_score.is_finite() {
+                Some((id, w_score))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if scored.is_empty() {
+        return;
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let allow_cont_base = policy == RotationPolicy::Continuous3D;
+    for &(id, _) in scored.iter().take(max_kicks) {
+        let type_idx = tracker.type_of_id[id];
+        let angs = &cache.angles_by_type[type_idx];
+        if angs.is_empty() {
+            continue;
+        }
+        let is_circle = cache.is_circle[type_idx];
+        let allow_cont_rot = allow_cont_base && !is_circle;
+        let base_shape = prob.instance().item(type_idx).shape_cd();
+        let pk = tracker.pk_of_id[id];
+        let cur_dt = prob.layout().placed_items()[pk].d_transf();
+        let (cur_tx, cur_ty) = cur_dt.translation();
+        let cur_theta = cur_dt.rotation();
+
+        let n_cav = tracker.cavity_boxes.len();
+        let mut best_cand: Option<(DTransformation, f32)> = None;
+        for s_idx in 0..24 {
+            let (theta, rot_bbox) = if allow_cont_rot && rng.next_f32() < 0.40 {
+                let th = (cur_theta + rng.normal_approx() * 0.16).rem_euclid(TWO_PI);
+                (th, rotated_bbox_fast(base_shape.as_ref(), th))
+            } else {
+                let ra = angs[rng.range_usize(angs.len())];
+                (ra.theta, ra.rot_bbox)
+            };
+            let Some((tx_min, tx_max, ty_min, ty_max)) =
+                translation_bounds(rot_bbox, strip_w, strip_h)
+            else {
+                continue;
+            };
+            let (sx, sy) = if s_idx < 18 && n_cav > 0 {
+                let cb = tracker.cavity_boxes[rng.range_usize(n_cav)];
+                let c_cx_lo = cb.x_min - 0.5 * (rot_bbox.x_min + rot_bbox.x_max);
+                let c_cx_hi = cb.x_max - 0.5 * (rot_bbox.x_min + rot_bbox.x_max);
+                let c_cy_lo = cb.y_min - 0.5 * (rot_bbox.y_min + rot_bbox.y_max);
+                let c_cy_hi = cb.y_max - 0.5 * (rot_bbox.y_min + rot_bbox.y_max);
+                let lo_x = c_cx_lo.max(tx_min);
+                let hi_x = c_cx_hi.min(tx_max);
+                let lo_y = c_cy_lo.max(ty_min);
+                let hi_y = c_cy_hi.min(ty_max);
+                if lo_x <= hi_x && lo_y <= hi_y {
+                    (rng.range_f32(lo_x, hi_x), rng.range_f32(lo_y, hi_y))
+                } else {
+                    (rng.range_f32(tx_min, tx_max), rng.range_f32(ty_min, ty_max))
+                }
+            } else {
+                let lo_x = (cur_tx - 45.0).max(tx_min).min(tx_max);
+                let hi_x = (cur_tx + 45.0).min(tx_max).max(lo_x);
+                let lo_y = (cur_ty - 45.0).max(ty_min).min(ty_max);
+                let hi_y = (cur_ty + 45.0).min(ty_max).max(lo_y);
+                (rng.range_f32(lo_x, hi_x), rng.range_f32(lo_y, hi_y))
+            };
+            let dt = DTransformation::new(theta, (sx, sy));
+            let cutoff = best_cand.map_or(f32::INFINITY, |(_, l)| l);
+            if let Some(loss) = tracker.eval_candidate(prob, weights, id, dt, cutoff) {
+                if best_cand.is_none_or(|(_, bl)| loss < bl) {
+                    best_cand = Some((dt, loss));
+                }
+                if loss == 0.0 {
+                    break;
+                }
+            }
+        }
+        if let Some((dt, _)) = best_cand {
+            tracker.apply_move(prob, id, dt);
+        }
+    }
+}
+
 /// Shrinks strip width at `split_pos`: items with `bbox.centroid().0 > split_pos` shift left by `delta`.
 /// Leaves items left of `split_pos` untouched, confining collisions to a narrow vertical seam.
 pub fn shrink_strip_at_split(prob: &mut SPProblem, new_width: f32, split_pos: f32) -> Result<()> {
@@ -1386,10 +2131,17 @@ impl CoopWorker {
         policy: RotationPolicy,
         l_cur: f32,
         w_jagua: f32,
+        use_cavity: bool,
         deadline: Instant,
         solved_flag: &AtomicBool,
         progress: &GlobalLevelProgress,
     ) -> f32 {
+        if use_cavity {
+            self.tracker
+                .refresh_cavity_boxes(&cache.area_by_type, l_cur, w_jagua);
+        } else {
+            self.tracker.cavity_boxes.clear();
+        }
         self.candidates.clear();
         for id in 0..self.tracker.n {
             if self.tracker.item_total_loss(id) > 0.0 {
@@ -1402,7 +2154,8 @@ impl CoopWorker {
             if idx.is_multiple_of(8)
                 && (solved_flag.load(Ordering::Acquire)
                     || progress.is_bailed()
-                    || Instant::now() >= deadline)
+                    || Instant::now() >= deadline
+                    || (idx.is_multiple_of(32) && progress.should_stop(solved_flag)))
             {
                 break;
             }
@@ -1447,6 +2200,8 @@ fn separate_gls_coop(
     w_jagua: f32,
     iter_no_imprv_limit: usize,
     strike_limit: usize,
+    enable_relax: bool,
+    use_cavity: bool,
     master_rng: &mut FastRng,
     deadline: Instant,
     solved_flag: &AtomicBool,
@@ -1458,6 +2213,8 @@ fn separate_gls_coop(
 
     let mut min_loss_sol = master_prob.save();
     let mut min_loss_snap = master_tracker.save_snapshot();
+    let mut master_snap = TrackerSnapshot::default();
+    let mut win_snap = TrackerSnapshot::default();
     let mut min_loss = master_tracker.total_loss;
 
     let mut n_strikes = 0usize;
@@ -1477,6 +2234,11 @@ fn separate_gls_coop(
             && Instant::now() < deadline
         {
             if workers.len() <= 1 || pool.is_none() {
+                if use_cavity {
+                    master_tracker.refresh_cavity_boxes(&cache.area_by_type, l_cur, w_jagua);
+                } else {
+                    master_tracker.cavity_boxes.clear();
+                }
                 cand_buf.clear();
                 for id in 0..master_tracker.n {
                     if master_tracker.item_total_loss(id) > 0.0 {
@@ -1488,7 +2250,8 @@ fn separate_gls_coop(
                     if m_idx.is_multiple_of(8)
                         && (solved_flag.load(Ordering::Acquire)
                             || progress.is_bailed()
-                            || Instant::now() >= deadline)
+                            || Instant::now() >= deadline
+                            || (m_idx.is_multiple_of(32) && progress.should_stop(solved_flag)))
                     {
                         break 'outer;
                     }
@@ -1522,20 +2285,22 @@ fn separate_gls_coop(
                 }
             } else {
                 let master_sol = master_prob.save();
-                let master_snap = master_tracker.save_snapshot();
+                master_tracker.save_snapshot_into(&mut master_snap);
                 let w_ref: &GlsWeights = weights;
+                let snap_ref: &TrackerSnapshot = &master_snap;
                 let w_losses: Vec<f32> = pool.unwrap().install(|| {
                     workers
                         .par_iter_mut()
                         .map(|w| {
                             w.prob.restore(&master_sol);
-                            w.tracker.restore_snapshot_for_problem(&w.prob, &master_snap);
+                            w.tracker.restore_snapshot_for_problem(&w.prob, snap_ref);
                             w.sweep(
                                 w_ref,
                                 cache,
                                 policy,
                                 l_cur,
                                 w_jagua,
+                                use_cavity,
                                 deadline,
                                 solved_flag,
                                 progress,
@@ -1551,7 +2316,7 @@ fn separate_gls_coop(
                     .unwrap();
                 let winner = &workers[best_idx];
                 let win_sol = winner.prob.save();
-                let win_snap = winner.tracker.save_snapshot();
+                winner.tracker.save_snapshot_into(&mut win_snap);
                 master_prob.restore(&win_sol);
                 master_tracker.restore_snapshot_for_problem(master_prob, &win_snap);
             }
@@ -1573,7 +2338,7 @@ fn separate_gls_coop(
                 }
                 min_loss = loss;
                 min_loss_sol = master_prob.save();
-                min_loss_snap = master_tracker.save_snapshot();
+                master_tracker.save_snapshot_into(&mut min_loss_snap);
             } else {
                 n_iter_no_imprv += 1;
             }
@@ -1590,6 +2355,35 @@ fn separate_gls_coop(
         // Rollback to min_loss_sol WITHOUT resetting learned GLS weights!
         master_prob.restore(&min_loss_sol);
         master_tracker.restore_snapshot_for_problem(master_prob, &min_loss_snap);
+
+        // Hook 2: StrikeEscape relaxation on odd strikes using elevated GLS weights.
+        if enable_relax
+            && master_tracker.n >= 30
+            && n_strikes % 2 == 1
+            && n_strikes < strike_limit
+            && !progress.should_stop(solved_flag)
+            && Instant::now() < deadline
+        {
+            relax_problem_in_place(
+                master_prob,
+                master_tracker,
+                weights,
+                cache,
+                policy,
+                l_cur,
+                w_jagua,
+                RelaxMode::StrikeEscape,
+                25,
+            );
+            if master_tracker.is_separated() && master_prob.layout().is_collision_free() {
+                return (master_prob.save(), 0.0);
+            }
+            if master_tracker.total_loss < min_loss {
+                min_loss = master_tracker.total_loss;
+                min_loss_sol = master_prob.save();
+                master_tracker.save_snapshot_into(&mut min_loss_snap);
+            }
+        }
     }
 
     if trace_enabled() {
@@ -1602,8 +2396,42 @@ fn separate_gls_coop(
     (min_loss_sol, min_loss)
 }
 
+/// Chooses a low-crossing vertical seam in `[0.14 * W, 0.92 * W]` to minimize initial
+/// overlap energy when shrinking the strip width from `best_feas_w` to `l_next`.
+fn choose_min_crossing_split_pos(
+    prob: &SPProblem,
+    best_feas_w: f32,
+    l_next: f32,
+    shrink_idx: usize,
+    rng: &mut FastRng,
+) -> f32 {
+    if shrink_idx % 6 == 5 {
+        return best_feas_w * rng.range_f32(0.20, 0.90);
+    }
+    const K: usize = 24;
+    let delta = (best_feas_w - l_next).max(1.0);
+    let mut cands: [(f32, f32); K] = [(0.0, 0.0); K];
+    for (k, slot) in cands.iter_mut().enumerate() {
+        let x = best_feas_w * (0.14 + 0.78 * (k as f32) / ((K - 1) as f32));
+        *slot = (0.0, x);
+    }
+    for pi in prob.layout().placed_items().values() {
+        let bb = pi.shape().bbox();
+        let h = bb.height().max(1.0);
+        for (cost, x) in &mut cands {
+            if bb.x_min < *x + 0.5 * delta && bb.x_max > *x - delta {
+                *cost += h;
+            }
+        }
+    }
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let base_x = cands[shrink_idx % 3].1;
+    (base_x + rng.range_f32(-6.0, 6.0)).clamp(0.10 * best_feas_w, 0.96 * best_feas_w)
+}
+
 /// Runs a cooperative 3-stage GLS team (Stage 1 Coarse Exploration -> Stage 2 Interleaved
 /// Fine Exploration & Micro-Compression Burst -> Stage 3 Time-Decay Compression).
+#[allow(clippy::too_many_arguments)]
 pub fn run_gls_team(
     pre: &PreprocessedProblem,
     instance: &SPInstance,
@@ -1613,6 +2441,9 @@ pub fn run_gls_team(
     team_threads: usize,
     team_id: usize,
     seed: u64,
+    enable_relax: bool,
+    allow_elite_follow: bool,
+    allow_razor_rally: bool,
     deadline: Instant,
     solved_flag: &AtomicBool,
     progress: &GlobalLevelProgress,
@@ -1620,11 +2451,12 @@ pub fn run_gls_team(
 ) -> Result<Option<(SolutionOutput, CheckReport)>> {
     let w_jagua = pre.w_jagua_case_a();
     let l_target = pre.l_target_case_a();
+    let use_cavity = team_id % 2 == 1;
     let mut rng = FastRng::seed_from_u64(seed);
 
     let mut best_feas_sol = init_sol;
     let mut best_feas_w = best_feas_sol.strip_width();
-    progress.report_width(best_feas_w);
+    progress.report_solution(best_feas_w, &best_feas_sol);
 
     if trace_enabled() {
         eprintln!(
@@ -1705,6 +2537,19 @@ pub fn run_gls_team(
                     shrink_strip_at_split(&mut master_prob, l_next, split_pos)?;
                     master_tracker.rebuild_from_problem(&master_prob);
                     weights.reset();
+                    if enable_relax && master_tracker.n >= 30 {
+                        relax_problem_in_place(
+                            &mut master_prob,
+                            &mut master_tracker,
+                            &weights,
+                            cache,
+                            policy,
+                            l_next,
+                            w_jagua,
+                            RelaxMode::ShrinkAssist,
+                            35,
+                        );
+                    }
                     separate_gls_coop(
                         &mut master_prob,
                         &mut master_tracker,
@@ -1717,6 +2562,8 @@ pub fn run_gls_team(
                         w_jagua,
                         150,
                         3,
+                        enable_relax,
+                        use_cavity,
                         &mut rng,
                         stage1_deadline,
                         solved_flag,
@@ -1748,6 +2595,8 @@ pub fn run_gls_team(
                         w_jagua,
                         150,
                         3,
+                        enable_relax,
+                        use_cavity,
                         &mut rng,
                         stage1_deadline,
                         solved_flag,
@@ -1758,7 +2607,7 @@ pub fn run_gls_team(
                 if cand_loss == 0.0 {
                     best_feas_sol = cand_sol;
                     best_feas_w = l_next;
-                    progress.report_width(best_feas_w);
+                    progress.report_solution(best_feas_w, &best_feas_sol);
                     infeas_pool.clear();
                     conseq_fails = 0;
                     if trace_enabled() {
@@ -1774,6 +2623,22 @@ pub fn run_gls_team(
                 } else {
                     push_infeas(&mut infeas_pool, cand_sol, cand_loss, 24);
                     conseq_fails += 1;
+                    // Only the single designated follower worker may adopt global elite,
+                    // keeping all primary team basins 100% independent.
+                    if allow_elite_follow
+                        && conseq_fails >= 4
+                        && let Some((gw, gsol)) = progress.global_best_solution()
+                        && gw < best_feas_w * 0.980
+                    {
+                        best_feas_sol = gsol;
+                        best_feas_w = gw;
+                        infeas_pool.clear();
+                        conseq_fails = 0;
+                        if trace_enabled() {
+                            eprintln!("[GLS t={team_id}] S1 FOLLOW -> w={best_feas_w:.1}");
+                        }
+                        continue;
+                    }
                     if conseq_fails >= 6 {
                         break;
                     }
@@ -1790,28 +2655,63 @@ pub fn run_gls_team(
             let mut infeas_pool: Vec<(SPSolution, f32)> = Vec::new();
             let mut shrink_idx = 0usize;
             let mut conseq_fails = 0usize;
-            let mut next_burst_trigger = if best_feas_w <= l_target * 1.008 { 4 } else { 8 };
+            let mut lns_calls = 0usize;
+            let mut next_burst_trigger = if best_feas_w <= l_target * 1.025 { 2 } else { 6 };
 
             while best_feas_w > l_target
                 && !progress.should_stop(solved_flag)
                 && Instant::now() < stage2_deadline
             {
-                let step = if best_feas_w <= l_target * 1.010 {
+                let near_target = best_feas_w <= l_target * 1.025;
+                let try_direct_from_feas = infeas_pool.is_empty()
+                    || (near_target && (conseq_fails <= 2 || conseq_fails.is_multiple_of(3)));
+                let base_step = if best_feas_w <= l_target * 1.010 {
                     0.0025_f32
                 } else {
                     0.0040_f32
                 };
-                let l_next = (best_feas_w * (1.0 - step)).max(l_target);
-                let (cand_sol, cand_loss) = if infeas_pool.is_empty() {
-                    let split_pos = if shrink_idx.is_multiple_of(2) {
-                        best_feas_w * 0.5
-                    } else {
-                        best_feas_w * rng.range_f32(0.20, 0.80)
-                    };
+                let eff_step = if try_direct_from_feas && near_target {
+                    match conseq_fails {
+                        0 => base_step,
+                        1 => base_step * 0.50,
+                        _ => base_step * 0.28,
+                    }
+                } else {
+                    base_step
+                };
+                let l_next = (best_feas_w * (1.0 - eff_step)).max(l_target);
+                let (cand_sol, cand_loss) = if try_direct_from_feas {
                     master_prob.restore(&best_feas_sol);
+                    let split_pos = if (conseq_fails == 0 && best_feas_w <= l_target * 1.015)
+                        || (near_target && conseq_fails == 2)
+                    {
+                        best_feas_w
+                    } else {
+                        choose_min_crossing_split_pos(
+                            &master_prob,
+                            best_feas_w,
+                            l_next,
+                            shrink_idx.wrapping_add(conseq_fails),
+                            &mut rng,
+                        )
+                    };
+                    let iter_lim = if near_target && conseq_fails > 0 { 120 } else { 200 };
                     shrink_strip_at_split(&mut master_prob, l_next, split_pos)?;
                     master_tracker.rebuild_from_problem(&master_prob);
                     weights.reset();
+                    if enable_relax && master_tracker.n >= 30 {
+                        relax_problem_in_place(
+                            &mut master_prob,
+                            &mut master_tracker,
+                            &weights,
+                            cache,
+                            policy,
+                            l_next,
+                            w_jagua,
+                            RelaxMode::ShrinkAssist,
+                            35,
+                        );
+                    }
                     separate_gls_coop(
                         &mut master_prob,
                         &mut master_tracker,
@@ -1822,8 +2722,10 @@ pub fn run_gls_team(
                         policy,
                         l_next,
                         w_jagua,
-                        200,
+                        iter_lim,
                         3,
+                        enable_relax,
+                        use_cavity,
                         &mut rng,
                         stage2_deadline,
                         solved_flag,
@@ -1855,6 +2757,8 @@ pub fn run_gls_team(
                         w_jagua,
                         200,
                         3,
+                        enable_relax,
+                        use_cavity,
                         &mut rng,
                         stage2_deadline,
                         solved_flag,
@@ -1865,11 +2769,11 @@ pub fn run_gls_team(
                 if cand_loss == 0.0 {
                     best_feas_sol = cand_sol;
                     best_feas_w = l_next;
-                    progress.report_width(best_feas_w);
+                    progress.report_solution(best_feas_w, &best_feas_sol);
                     infeas_pool.clear();
                     conseq_fails = 0;
                     shrink_idx += 1;
-                    next_burst_trigger = if best_feas_w <= l_target * 1.008 { 4 } else { 8 };
+                    next_burst_trigger = if best_feas_w <= l_target * 1.025 { 2 } else { 6 };
                     if trace_enabled() {
                         eprintln!("[GLS t={team_id}] S2 FEAS w={best_feas_w:.1}");
                     }
@@ -1881,20 +2785,166 @@ pub fn run_gls_team(
                         return Ok(Some(verified));
                     }
                 } else {
+                    progress.report_infeas_loss(l_next, cand_loss);
                     push_infeas(&mut infeas_pool, cand_sol, cand_loss, 32);
                     conseq_fails += 1;
+                    if allow_elite_follow
+                        && conseq_fails >= 6
+                        && let Some((gw, gsol)) = progress.global_best_solution()
+                        && gw < best_feas_w * 0.985
+                    {
+                        best_feas_sol = gsol;
+                        best_feas_w = gw;
+                        infeas_pool.clear();
+                        conseq_fails = 0;
+                        if trace_enabled() {
+                            eprintln!("[GLS t={team_id}] S2 FOLLOW -> w={best_feas_w:.1}");
+                        }
+                        continue;
+                    }
+                    if allow_razor_rally
+                        && let Some((gw, gsol)) = progress.global_best_solution()
+                        && ((conseq_fails >= 3 && gw <= l_target * 1.0045 && gw < best_feas_w - 14.0)
+                            || (conseq_fails >= 1 && gw <= l_target + 20.0 && best_feas_w > gw + 45.0))
+                    {
+                        best_feas_sol = gsol;
+                        best_feas_w = gw;
+                        infeas_pool.clear();
+                        conseq_fails = 0;
+                        shrink_idx = shrink_idx.wrapping_add(team_id * 3 + 1);
+                        next_burst_trigger = 2;
+                        if trace_enabled() {
+                            eprintln!("[GLS t={team_id}] S2 RAZOR-RALLY -> w={best_feas_w:.1}");
+                        }
+                        continue;
+                    }
+
+                    if conseq_fails == 4
+                        && lns_calls < 2
+                        && team_threads == 1
+                        && allow_razor_rally
+                        && best_feas_w <= l_target * 1.015
+                        && !progress.should_stop(solved_flag)
+                        && Instant::now() < stage2_deadline
+                    {
+                        lns_calls += 1;
+                        if let Ok(Some((lns_sol, lns_w))) = ruin_recreate_near_target(
+                            pre,
+                            instance,
+                            &best_feas_sol,
+                            cache,
+                            seed ^ (shrink_idx as u64) ^ ((lns_calls as u64) << 16),
+                            stage2_deadline,
+                        ) && lns_w < best_feas_w - 0.25
+                        {
+                            best_feas_sol = lns_sol;
+                            best_feas_w = lns_w;
+                            progress.report_solution(best_feas_w, &best_feas_sol);
+                            infeas_pool.clear();
+                            conseq_fails = 0;
+                            shrink_idx += 1;
+                            next_burst_trigger = 2;
+                            if trace_enabled() {
+                                eprintln!("[GLS t={team_id}] S2 LNS-TAIL FEAS w={best_feas_w:.1}");
+                            }
+                            if best_feas_w <= l_target
+                                && let Some(verified) =
+                                    export_and_verify_case_a(pre, &best_feas_sol, n_try)?
+                            {
+                                solved_flag.store(true, Ordering::Release);
+                                return Ok(Some(verified));
+                            }
+                            continue;
+                        }
+                        if best_feas_w <= l_target + 48.0
+                            && !progress.should_stop(solved_flag)
+                            && Instant::now() < stage2_deadline
+                        {
+                            let lns_gls_deadline =
+                                (Instant::now() + Duration::from_millis(1_100)).min(stage2_deadline);
+                            let l_lns = if best_feas_w <= l_target + 14.0 {
+                                l_target
+                            } else {
+                                (best_feas_w - 9.0).max(l_target)
+                            };
+                            master_prob.restore(&best_feas_sol);
+                            shrink_strip_at_split(&mut master_prob, l_lns, best_feas_w)?;
+                            master_tracker.rebuild_from_problem(&master_prob);
+                            weights.reset();
+                            kick_hot_colliders_into_cavity(
+                                &mut master_prob,
+                                &mut master_tracker,
+                                &weights,
+                                cache,
+                                policy,
+                                l_lns,
+                                w_jagua,
+                                2,
+                                &mut rng,
+                            );
+                            let (lns_sol, lns_loss) = separate_gls_coop(
+                                &mut master_prob,
+                                &mut master_tracker,
+                                &mut weights,
+                                &mut workers,
+                                pool.as_ref(),
+                                cache,
+                                policy,
+                                l_lns,
+                                w_jagua,
+                                150,
+                                4,
+                                enable_relax,
+                                true,
+                                &mut rng,
+                                lns_gls_deadline,
+                                solved_flag,
+                                progress,
+                            );
+                            if lns_loss == 0.0 {
+                                best_feas_sol = lns_sol;
+                                best_feas_w = l_lns;
+                                progress.report_solution(best_feas_w, &best_feas_sol);
+                                infeas_pool.clear();
+                                conseq_fails = 0;
+                                shrink_idx += 1;
+                                next_burst_trigger = 2;
+                                if trace_enabled() {
+                                    eprintln!(
+                                        "[GLS t={team_id}] S2 LNS-TAIL FEAS w={best_feas_w:.1}"
+                                    );
+                                }
+                                if best_feas_w <= l_target
+                                    && let Some(verified) =
+                                        export_and_verify_case_a(pre, &best_feas_sol, n_try)?
+                                {
+                                    solved_flag.store(true, Ordering::Release);
+                                    return Ok(Some(verified));
+                                }
+                                continue;
+                            } else {
+                                progress.report_infeas_loss(l_lns, lns_loss);
+                                push_infeas(&mut infeas_pool, lns_sol, lns_loss, 32);
+                            }
+                        }
+                    }
 
                     if best_feas_w <= l_target * 1.025 && conseq_fails >= next_burst_trigger {
-                        let burst_deadline =
-                            (Instant::now() + Duration::from_secs(6)).min(stage2_deadline);
+                        let ultra_razor = best_feas_w <= l_target + 20.0;
+                        let burst_deadline = (Instant::now()
+                            + Duration::from_secs(if ultra_razor { 9 } else { 6 }))
+                        .min(stage2_deadline);
+                        let max_c_fails = if ultra_razor { 6 } else { 4 };
+                        let min_c_step = if ultra_razor { 0.00008_f32 } else { 0.00015_f32 };
+                        let burst_no_imprv = if ultra_razor { 145 } else { 100 };
                         let mut c_step =
                             ((best_feas_w - l_target) / (best_feas_w * 3.0)).clamp(0.0003, 0.0018);
                         let mut c_fails = 0usize;
                         let mut burst_improved = false;
 
                         while best_feas_w > l_target
-                            && c_fails < 4
-                            && c_step >= 0.00015
+                            && c_fails < max_c_fails
+                            && c_step >= min_c_step
                             && !progress.should_stop(solved_flag)
                             && Instant::now() < burst_deadline
                         {
@@ -1902,11 +2952,34 @@ pub fn run_gls_team(
                             if c_next >= best_feas_w - 1e-4 {
                                 break;
                             }
-                            let sp = best_feas_w * rng.range_f32(0.05, 0.95);
                             master_prob.restore(&best_feas_sol);
+                            let sp = if c_fails == 0 && best_feas_w <= l_target * 1.012 {
+                                best_feas_w
+                            } else {
+                                choose_min_crossing_split_pos(
+                                    &master_prob,
+                                    best_feas_w,
+                                    c_next,
+                                    shrink_idx.wrapping_add(c_fails),
+                                    &mut rng,
+                                )
+                            };
                             shrink_strip_at_split(&mut master_prob, c_next, sp)?;
                             master_tracker.rebuild_from_problem(&master_prob);
                             weights.reset();
+                            if enable_relax && master_tracker.n >= 30 {
+                                relax_problem_in_place(
+                                    &mut master_prob,
+                                    &mut master_tracker,
+                                    &weights,
+                                    cache,
+                                    policy,
+                                    c_next,
+                                    w_jagua,
+                                    RelaxMode::ShrinkAssist,
+                                    35,
+                                );
+                            }
 
                             let (c_sol, c_loss) = separate_gls_coop(
                                 &mut master_prob,
@@ -1918,8 +2991,10 @@ pub fn run_gls_team(
                                 policy,
                                 c_next,
                                 w_jagua,
-                                100,
+                                burst_no_imprv,
                                 4,
+                                enable_relax,
+                                use_cavity,
                                 &mut rng,
                                 burst_deadline,
                                 solved_flag,
@@ -1929,7 +3004,7 @@ pub fn run_gls_team(
                             if c_loss == 0.0 {
                                 best_feas_sol = c_sol;
                                 best_feas_w = c_next;
-                                progress.report_width(best_feas_w);
+                                progress.report_solution(best_feas_w, &best_feas_sol);
                                 burst_improved = true;
                                 c_fails = 0;
                                 if trace_enabled() {
@@ -1952,17 +3027,28 @@ pub fn run_gls_team(
                             infeas_pool.clear();
                             conseq_fails = 0;
                             shrink_idx += 1;
-                            next_burst_trigger = if best_feas_w <= l_target * 1.008 { 4 } else { 8 };
+                            next_burst_trigger = if best_feas_w <= l_target * 1.025 { 2 } else { 6 };
                         } else {
-                            next_burst_trigger = conseq_fails + 12;
+                            next_burst_trigger = conseq_fails
+                                + if ultra_razor {
+                                    2
+                                } else if best_feas_w <= l_target * 1.015 {
+                                    5
+                                } else {
+                                    10
+                                };
                         }
+                    }
+
+                    if best_feas_w <= l_target + 18.0 && conseq_fails >= 12 {
+                        break;
                     }
                 }
             }
         }
     }
 
-    // Stage 3: Fine Compression with remaining budget, linear time-based step decay.
+    // Stage 3: Persistent-Weight Fine Compression + Collision-Chain Kick.
     let rem3 = deadline.saturating_duration_since(Instant::now());
     if best_feas_w > l_target
         && !progress.should_stop(solved_flag)
@@ -1976,22 +3062,98 @@ pub fn run_gls_team(
             0.0025_f32
         };
         let end_step = 0.00005_f32;
+        let mut s3_idx = 0usize;
+        let mut s3_carry: Option<(SPSolution, f32, f32)> = None;
 
         while best_feas_w > l_target
             && !progress.should_stop(solved_flag)
             && Instant::now() < deadline
         {
+            if allow_razor_rally
+                && s3_idx.is_multiple_of(4)
+                && let Some((gw, gsol)) = progress.global_best_solution()
+                && gw <= l_target + 16.0
+                && gw < best_feas_w - 3.0
+            {
+                best_feas_sol = gsol;
+                best_feas_w = gw;
+                s3_carry = None;
+                if trace_enabled() {
+                    eprintln!("[GLS t={team_id}] S3 RAZOR-RALLY -> w={best_feas_w:.1}");
+                }
+            }
             let ratio = (stage3_start.elapsed().as_secs_f32() / stage3_secs).clamp(0.0, 1.0);
-            let comp_step = start_step + ratio * (end_step - start_step);
-            let comp_next = (best_feas_w * (1.0 - comp_step)).max(l_target);
+            let time_step = start_step + ratio * (end_step - start_step);
+            let comp_next = if best_feas_w <= l_target + 0.65
+                || (best_feas_w <= l_target + 8.5 && s3_idx % 2 == 1)
+            {
+                l_target
+            } else if best_feas_w <= l_target + 15.0 {
+                let gap_step = ((best_feas_w - l_target) / (best_feas_w * 2.2)).max(0.00008);
+                (best_feas_w * (1.0 - time_step.min(gap_step))).max(l_target)
+            } else {
+                (best_feas_w * (1.0 - time_step)).max(l_target)
+            };
             if comp_next >= best_feas_w - 1e-4 {
                 break;
             }
-            let sp = rng.range_f32(0.0, best_feas_w);
-            master_prob.restore(&best_feas_sol);
-            shrink_strip_at_split(&mut master_prob, comp_next, sp)?;
-            master_tracker.rebuild_from_problem(&master_prob);
-            weights.reset();
+            let cycle_pos = s3_idx % 4;
+            let use_carry = cycle_pos != 0 && s3_carry.is_some();
+            let attempt_w = if let Some((_, cw, _)) = s3_carry
+                && use_carry
+            {
+                comp_next.min(cw)
+            } else {
+                comp_next
+            };
+            if use_carry && let Some((ref csol, cw, _)) = s3_carry {
+                master_prob.restore(csol);
+                if cw > attempt_w + 1e-4 {
+                    shrink_strip_at_split(&mut master_prob, attempt_w, best_feas_w)?;
+                }
+                master_tracker.rebuild_from_problem(&master_prob);
+                kick_hot_colliders_into_cavity(
+                    &mut master_prob,
+                    &mut master_tracker,
+                    &weights,
+                    cache,
+                    policy,
+                    attempt_w,
+                    w_jagua,
+                    2,
+                    &mut rng,
+                );
+            } else {
+                master_prob.restore(&best_feas_sol);
+                let sp = if s3_idx.is_multiple_of(3) && best_feas_w <= l_target * 1.012 {
+                    best_feas_w
+                } else {
+                    choose_min_crossing_split_pos(
+                        &master_prob,
+                        best_feas_w,
+                        attempt_w,
+                        s3_idx,
+                        &mut rng,
+                    )
+                };
+                shrink_strip_at_split(&mut master_prob, attempt_w, sp)?;
+                master_tracker.rebuild_from_problem(&master_prob);
+                weights.reset();
+                if enable_relax && master_tracker.n >= 30 {
+                    relax_problem_in_place(
+                        &mut master_prob,
+                        &mut master_tracker,
+                        &weights,
+                        cache,
+                        policy,
+                        attempt_w,
+                        w_jagua,
+                        RelaxMode::ShrinkAssist,
+                        35,
+                    );
+                }
+            }
+            s3_idx = s3_idx.wrapping_add(1);
 
             let (comp_sol, comp_loss) = separate_gls_coop(
                 &mut master_prob,
@@ -2001,10 +3163,12 @@ pub fn run_gls_team(
                 pool.as_ref(),
                 cache,
                 policy,
-                comp_next,
+                attempt_w,
                 w_jagua,
-                100,
-                5,
+                if use_carry { 130 } else { 110 },
+                4,
+                enable_relax,
+                use_cavity,
                 &mut rng,
                 deadline,
                 solved_flag,
@@ -2013,8 +3177,9 @@ pub fn run_gls_team(
 
             if comp_loss == 0.0 {
                 best_feas_sol = comp_sol;
-                best_feas_w = comp_next;
-                progress.report_width(best_feas_w);
+                best_feas_w = attempt_w;
+                s3_carry = None;
+                progress.report_solution(best_feas_w, &best_feas_sol);
                 if trace_enabled() {
                     eprintln!("[GLS t={team_id}] S3 CMPR FEAS w={best_feas_w:.1}");
                 }
@@ -2024,6 +3189,13 @@ pub fn run_gls_team(
                 {
                     solved_flag.store(true, Ordering::Release);
                     return Ok(Some(verified));
+                }
+            } else {
+                progress.report_infeas_loss(attempt_w, comp_loss);
+                if s3_carry.as_ref().is_none_or(|(_, cw, cl)| {
+                    attempt_w < *cw - 0.5 || (attempt_w <= *cw + 0.5 && comp_loss < *cl)
+                }) {
+                    s3_carry = Some((comp_sol, attempt_w, comp_loss));
                 }
             }
         }
