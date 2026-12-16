@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use jagua_rs::probs::spp::entities::SPSolution;
+use rayon::prelude::*;
 
 use crate::checker::{CheckReport, CheckerConfig, verify_solution};
 use crate::export::write_solution_json;
@@ -19,12 +20,11 @@ use crate::model::SolutionOutput;
 use crate::preprocess::{PreprocessedProblem, default_cde_config};
 use crate::solver::constructive::{
     BlfObjective, OrderStrategy, PieceOrientCache, RotationPolicy, VerticalBias, bind_cancel_flag,
-    construct_blf_layout, export_and_verify_case_a, find_initial_n0,
+    construct_blf_layout, export_and_verify_case_a, find_initial_n0, repack_tail_blf,
 };
 use crate::solver::gls::{GlobalLevelProgress, run_gls_team, trace_enabled};
 use crate::solver::multilevel::{
     MultilevelResult, build_multilevel_clusters_and_promote, construct_cluster_blf,
-    macro_gls_refine,
 };
 use crate::solver::periodic::{
     PeriodicWarmStartResult, build_periodic_tiles, build_warm_start_from_tile,
@@ -324,8 +324,8 @@ fn assign_teams(
                     init_source: src_m,
                 });
                 teams
-            } else {
-                // Large-N (> 450 pieces): independent island workers maximize parallel basin diversity.
+            } else if total_pieces <= 850 {
+                // Tier 2 (451..=850 pieces): balanced 10-island diversity (Continuous3D + Axis4 + Step90 + Axis8).
                 let mut teams = Vec::with_capacity(w);
                 let pattern: [(RotationPolicy, InitSource); 10] = [
                     (RotationPolicy::Continuous3D, src_p),
@@ -348,6 +348,30 @@ fn assign_teams(
                     });
                 }
                 teams
+            } else {
+                // Tier 3 (> 850 pieces): fast orthogonal-majority 10-island portfolio (3.5x higher sweep throughput).
+                let mut teams = Vec::with_capacity(w);
+                let huge_pattern: [(RotationPolicy, InitSource); 10] = [
+                    (RotationPolicy::Step90, src_p),
+                    (RotationPolicy::Step90, src_m),
+                    (RotationPolicy::Step90, src_p),
+                    (RotationPolicy::Step90, src_m),
+                    (RotationPolicy::Step90, InitSource::Blf),
+                    (RotationPolicy::Axis4, src_p),
+                    (RotationPolicy::Axis4, src_m),
+                    (RotationPolicy::Axis8, src_p),
+                    (RotationPolicy::Continuous3D, src_m),
+                    (RotationPolicy::Continuous3D, src_p),
+                ];
+                for i in 0..w {
+                    let (policy, init_source) = huge_pattern[i % huge_pattern.len()];
+                    teams.push(TeamSpec {
+                        policy,
+                        team_threads: 1,
+                        init_source,
+                    });
+                }
+                teams
             }
         }
     };
@@ -359,28 +383,6 @@ fn assign_teams(
         }
     }
     teams
-}
-
-fn diversity_config(wid: usize, worker_seed: u64) -> (OrderStrategy, VerticalBias, BlfObjective) {
-    let bias = match wid % 3 {
-        0 => VerticalBias::BottomLeft,
-        1 => VerticalBias::TopLeft,
-        _ => VerticalBias::Alternating,
-    };
-    let obj = if wid % 4 == 3 {
-        BlfObjective::MinXMin
-    } else {
-        BlfObjective::MinXMax
-    };
-    let order = match wid {
-        0 => OrderStrategy::ConvexHullAreaDesc,
-        1 => OrderStrategy::AreaDesc,
-        2 => OrderStrategy::DiameterDesc,
-        3 => OrderStrategy::ConcaveFirst,
-        4 => OrderStrategy::PerimeterDesc,
-        _ => OrderStrategy::Jittered(worker_seed ^ 0x517C_C1B7_2722_0A95),
-    };
-    (order, bias, obj)
 }
 
 fn solution_max_x(pre: &PreprocessedProblem, sol: &SolutionOutput) -> f32 {
@@ -724,6 +726,11 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
             let level_cluster_ws: Option<SPSolution> = cached_cluster_next_sol
                 .take()
                 .and_then(|(cn, sol)| if cn == n_try { Some(sol) } else { None });
+            let cached_blf_sol: Option<SPSolution> = if !is_jump {
+                cached_next_sol.take()
+            } else {
+                None
+            };
 
             if let Some(ref csol) = level_cluster_ws
                 && csol.strip_width() <= l_target
@@ -737,117 +744,452 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                 flush_checkpoint(cfg, &best_solution);
                 continue;
             }
-
-            // Skip redundant serial BLF when a Step 2 cluster warm-start is already available for n_try;
-            // Blf teams construct in parallel inside std::thread::scope.
-            let base_blf_sol = if !is_jump
-                && let Some(cached) = cached_next_sol.take()
+            if let Some(ref bsol) = cached_blf_sol
+                && bsol.strip_width() <= l_target
+                && let Some((out, rep)) = export_and_verify_case_a(pre, bsol, n_try)?
             {
-                Some(cached)
-            } else if level_cluster_ws.is_some() {
-                None
+                best_n = n_try;
+                best_solution = out;
+                best_report = rep;
+                last_solved_w = solution_max_x(pre, &best_solution);
+                history.push((best_n, start.elapsed().as_secs_f64()));
+                flush_checkpoint(cfg, &best_solution);
+                continue;
+            }
+
+            let total_pieces = n_try * pre.pieces_per_set;
+
+            // Phase 3A: Parallel Multi-Family Warm-Start Pool (Multilevel + Periodic + BLF + Tail-Repack).
+            // Never pass 72-angle enriched_axis8_cache into singleton BLF backfill on large-N files!
+            let raw_singleton_cache = if total_pieces > 600 {
+                &init.step90_cache
             } else {
-                match construct_blf_layout(
-                    pre,
-                    &shared_inst,
-                    &init.step90_cache,
-                    OrderStrategy::ConvexHullAreaDesc,
-                    VerticalBias::BottomLeft,
-                    BlfObjective::MinXMax,
-                    None,
-                    Some(level_deadline),
-                ) {
-                    Ok(opt) => opt.map(|(sol, _)| sol),
-                    Err(e) => {
-                        eprintln!("WARNING: base BLF failed at n={n_try}: {e}");
-                        break;
-                    }
-                }
+                axis8_cache.as_ref().unwrap_or(&init.step90_cache)
             };
 
-            if let Some(ref bsol) = base_blf_sol
-                && bsol.strip_width() <= l_target
-            {
-                match export_and_verify_case_a(pre, bsol, n_try) {
-                    Ok(Some((out, rep))) => {
-                        best_n = n_try;
-                        best_solution = out;
-                        best_report = rep;
-                        last_solved_w = solution_max_x(pre, &best_solution);
-                        history.push((best_n, start.elapsed().as_secs_f64()));
-                        flush_checkpoint(cfg, &best_solution);
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        eprintln!("WARNING: export/verify failed at n={n_try}: {e}");
-                        break;
+            #[derive(Clone, Copy)]
+            enum WsTask {
+                ClusterMode(usize),
+                PeriodicTile(usize),
+                PureBlf(bool),
+            }
+
+            let mut ws_tasks: Vec<WsTask> = Vec::new();
+            if !cluster_pool.is_empty() {
+                let has_hetero = cluster_pool.iter().any(|t| !t.is_homogeneous);
+                let cl_modes: &[usize] = match (level_cluster_ws.is_some(), has_hetero) {
+                    (true, true) => &[5, 4, 3, 1, 2],
+                    (true, false) => &[5, 4, 3, 1],
+                    (false, true) => &[0, 5, 4, 3, 1, 2],
+                    (false, false) => &[0, 5, 4, 3, 1],
+                };
+                for &m in cl_modes {
+                    ws_tasks.push(WsTask::ClusterMode(m));
+                }
+            }
+            for tile_idx in 0..tile_pool.len().min(4) {
+                ws_tasks.push(WsTask::PeriodicTile(tile_idx));
+            }
+            if cached_blf_sol.is_none() {
+                ws_tasks.push(WsTask::PureBlf(false));
+            }
+            ws_tasks.push(WsTask::PureBlf(true));
+
+            let max_ws_ms: u64 = if total_pieces > 800 {
+                12_000
+            } else if total_pieces > 450 {
+                7_500
+            } else {
+                4_500
+            };
+            let ws_budget = rem_now
+                .mul_f64(0.22)
+                .clamp(Duration::from_millis(1200), Duration::from_millis(max_ws_ms));
+            let ws_deadline = (Instant::now() + ws_budget).min(level_deadline);
+            let ws_solved = Arc::new(AtomicBool::new(false));
+            let ws_promo: Mutex<Option<(SolutionOutput, CheckReport)>> = Mutex::new(None);
+
+            let ws_pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(num_threads.clamp(1, ws_tasks.len().max(1)))
+                .build()?;
+
+            let ws_outputs: Vec<(InitSource, Option<(SPSolution, f32)>)> = ws_pool.install(|| {
+                ws_tasks
+                    .par_iter()
+                    .map(|&task| {
+                        let _guard = bind_cancel_flag(Some(Arc::clone(&ws_solved)));
+                        if ws_solved.load(Ordering::Acquire) || Instant::now() >= ws_deadline {
+                            let fam = match task {
+                                WsTask::ClusterMode(_) => InitSource::MultilevelMelt,
+                                WsTask::PeriodicTile(_) => InitSource::Periodic,
+                                WsTask::PureBlf(_) => InitSource::Blf,
+                            };
+                            return (fam, None);
+                        }
+                        match task {
+                            WsTask::ClusterMode(m) => {
+                                let sc = if m == 0 || m >= 3 {
+                                    raw_singleton_cache
+                                } else {
+                                    &init.step90_cache
+                                };
+                                let got = construct_cluster_blf(
+                                    pre,
+                                    &init.base_items,
+                                    &cluster_pool,
+                                    sc,
+                                    n_try,
+                                    None,
+                                    m,
+                                    Some(ws_deadline),
+                                )
+                                .ok()
+                                .flatten()
+                                .map(|(s, w, _)| (s, w));
+                                if let Some((ref sol, w)) = got
+                                    && w <= l_target
+                                    && let Ok(Some((out, rep))) =
+                                        export_and_verify_case_a(pre, sol, n_try)
+                                {
+                                    let mut g = ws_promo.lock().unwrap_or_else(|p| p.into_inner());
+                                    if g.is_none() {
+                                        *g = Some((out, rep));
+                                    }
+                                    ws_solved.store(true, Ordering::Release);
+                                }
+                                (InitSource::MultilevelMelt, got)
+                            }
+                            WsTask::PeriodicTile(tidx) => {
+                                let tile = &tile_pool[tidx];
+                                let t_cache = match tile.policy {
+                                    RotationPolicy::Step90 => &init.step90_cache,
+                                    RotationPolicy::Axis4 => &init.axis4_cache,
+                                    RotationPolicy::Axis8 | RotationPolicy::Continuous3D => {
+                                        raw_singleton_cache
+                                    }
+                                };
+                                let got = build_warm_start_from_tile(
+                                    pre,
+                                    &shared_inst,
+                                    tile,
+                                    n_try,
+                                    t_cache,
+                                    tile.policy,
+                                    OrderStrategy::ConvexHullAreaDesc,
+                                    VerticalBias::BottomLeft,
+                                    Some(ws_deadline),
+                                )
+                                .ok()
+                                .flatten();
+                                if let Some((ref sol, w)) = got
+                                    && w <= l_target
+                                    && let Ok(Some((out, rep))) =
+                                        export_and_verify_case_a(pre, sol, n_try)
+                                {
+                                    let mut g = ws_promo.lock().unwrap_or_else(|p| p.into_inner());
+                                    if g.is_none() {
+                                        *g = Some((out, rep));
+                                    }
+                                    ws_solved.store(true, Ordering::Release);
+                                }
+                                (InitSource::Periodic, got)
+                            }
+                            WsTask::PureBlf(use_axis4) => {
+                                let (b_cache, ord, bias) = if use_axis4 {
+                                    (
+                                        &init.axis4_cache,
+                                        OrderStrategy::AreaDesc,
+                                        VerticalBias::Alternating,
+                                    )
+                                } else {
+                                    (
+                                        &init.step90_cache,
+                                        OrderStrategy::ConvexHullAreaDesc,
+                                        VerticalBias::BottomLeft,
+                                    )
+                                };
+                                let got = construct_blf_layout(
+                                    pre,
+                                    &shared_inst,
+                                    b_cache,
+                                    ord,
+                                    bias,
+                                    BlfObjective::MinXMax,
+                                    None,
+                                    Some(ws_deadline),
+                                )
+                                .ok()
+                                .flatten();
+                                if let Some((ref sol, w)) = got
+                                    && w <= l_target
+                                    && let Ok(Some((out, rep))) =
+                                        export_and_verify_case_a(pre, sol, n_try)
+                                {
+                                    let mut g = ws_promo.lock().unwrap_or_else(|p| p.into_inner());
+                                    if g.is_none() {
+                                        *g = Some((out, rep));
+                                    }
+                                    ws_solved.store(true, Ordering::Release);
+                                }
+                                (InitSource::Blf, got)
+                            }
+                        }
+                    })
+                    .collect()
+            });
+
+            if let Some((out, rep)) = ws_promo.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                best_n = n_try;
+                best_solution = out;
+                best_report = rep;
+                last_solved_w = solution_max_x(pre, &best_solution);
+                history.push((best_n, start.elapsed().as_secs_f64()));
+                flush_checkpoint(cfg, &best_solution);
+                continue;
+            }
+
+            let mut m_cands: Vec<(SPSolution, f32)> = Vec::new();
+            let mut p_cands: Vec<(SPSolution, f32)> = Vec::new();
+            let mut b_cands: Vec<(SPSolution, f32)> = Vec::new();
+            let had_step2_cluster_ws = level_cluster_ws.is_some();
+            if let Some(csol) = level_cluster_ws {
+                let cw = csol.strip_width();
+                m_cands.push((csol, cw));
+            }
+            if let Some(bsol) = cached_blf_sol {
+                let bw = bsol.strip_width();
+                b_cands.push((bsol, bw));
+            }
+            for (fam, opt) in ws_outputs {
+                if let Some((sol, w)) = opt {
+                    match fam {
+                        InitSource::MultilevelMelt => m_cands.push((sol, w)),
+                        InitSource::Periodic => p_cands.push((sol, w)),
+                        InitSource::Blf => b_cands.push((sol, w)),
                     }
                 }
             }
 
-            let base_blf_w = match &base_blf_sol {
-                Some(bsol) => bsol.strip_width(),
-                None => l_target * 1.22,
+            let sort_dedup = |v: &mut Vec<(SPSolution, f32)>| {
+                v.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let mut dedup: Vec<(SPSolution, f32)> = Vec::with_capacity(v.len());
+                for item in v.drain(..) {
+                    if !dedup.iter().any(|e| (e.1 - item.1).abs() < 2.0) {
+                        dedup.push(item);
+                    }
+                }
+                *v = dedup;
+            };
+            sort_dedup(&mut m_cands);
+            sort_dedup(&mut p_cands);
+            sort_dedup(&mut b_cands);
+
+            // Apply fast Tail-End Local Repack on #1 Periodic candidate (and #1 Cluster candidate if fresh).
+            let mut repack_promoted: Option<(SolutionOutput, CheckReport)> = None;
+            if let Some((psol, pw)) = p_cands.first_mut()
+                && *pw > l_target
+                && *pw <= l_target * 1.13
+                && Instant::now() < level_deadline
+                && let Ok(Some((rp_sol, rp_w))) = ws_pool.install(|| {
+                    repack_tail_blf(
+                        pre,
+                        &init.base_items,
+                        psol,
+                        n_try,
+                        raw_singleton_cache,
+                        Some(level_deadline),
+                    )
+                })
+            {
+                if trace_enabled() {
+                    eprintln!(
+                        "[WS-POOL] periodic tail-repack n={n_try} {:.1} -> {:.1} (-{:.1} mm)",
+                        *pw,
+                        rp_w,
+                        *pw - rp_w
+                    );
+                }
+                *psol = rp_sol;
+                *pw = rp_w;
+                if *pw <= l_target
+                    && let Some(ver) = export_and_verify_case_a(pre, psol, n_try)?
+                {
+                    repack_promoted = Some(ver);
+                }
+            }
+            if repack_promoted.is_none()
+                && !had_step2_cluster_ws
+                && let Some((msol, mw)) = m_cands.first_mut()
+                && *mw > l_target
+                && *mw <= l_target * 1.13
+                && Instant::now() < level_deadline
+                && let Ok(Some((rp_sol, rp_w))) = ws_pool.install(|| {
+                    repack_tail_blf(
+                        pre,
+                        &init.base_items,
+                        msol,
+                        n_try,
+                        raw_singleton_cache,
+                        Some(level_deadline),
+                    )
+                })
+            {
+                if trace_enabled() {
+                    eprintln!(
+                        "[WS-POOL] cluster tail-repack n={n_try} {:.1} -> {:.1} (-{:.1} mm)",
+                        *mw,
+                        rp_w,
+                        *mw - rp_w
+                    );
+                }
+                *msol = rp_sol;
+                *mw = rp_w;
+                if *mw <= l_target
+                    && let Some(ver) = export_and_verify_case_a(pre, msol, n_try)?
+                {
+                    repack_promoted = Some(ver);
+                }
+            }
+            if let Some((out, rep)) = repack_promoted {
+                best_n = n_try;
+                best_solution = out;
+                best_report = rep;
+                last_solved_w = solution_max_x(pre, &best_solution);
+                history.push((best_n, start.elapsed().as_secs_f64()));
+                flush_checkpoint(cfg, &best_solution);
+                continue;
+            }
+
+            // Pick global shortest warm-start `w_star` and its source family.
+            let mut star_pick: Option<(InitSource, SPSolution, f32)> = None;
+            for (fam, list) in [
+                (InitSource::MultilevelMelt, &m_cands),
+                (InitSource::Periodic, &p_cands),
+                (InitSource::Blf, &b_cands),
+            ] {
+                if let Some((sol, w)) = list.first()
+                    && star_pick.as_ref().is_none_or(|(_, _, sw)| *w < *sw)
+                {
+                    star_pick = Some((fam, sol.clone(), *w));
+                }
+            }
+            let Some((star_fam, star_sol, star_w)) = star_pick else {
+                if is_jump {
+                    fail_ub = n_try;
+                    continue;
+                }
+                break;
             };
 
-            let total_pieces = n_try * pre.pieces_per_set;
+            if trace_enabled() {
+                eprintln!(
+                    "[WS-POOL] n={n_try} star={star_w:.1}({star_fam:?}) M={:?} P={:?} B={:?}",
+                    m_cands.iter().take(2).map(|x| x.1.round() as i32).collect::<Vec<_>>(),
+                    p_cands.iter().take(2).map(|x| x.1.round() as i32).collect::<Vec<_>>(),
+                    b_cands.iter().take(2).map(|x| x.1.round() as i32).collect::<Vec<_>>(),
+                );
+            }
+
+            // Phase 3B: 3-Tier Team Policies + Smart Multi-Family Basin Assignment.
             let teams = assign_teams(
                 num_threads,
-                !tile_pool.is_empty(),
-                !cluster_pool.is_empty(),
+                !p_cands.is_empty(),
+                !m_cands.is_empty(),
                 total_pieces,
                 has_concave,
             );
-            let solved_flag = Arc::new(AtomicBool::new(false));
-            let init_progress_w = match (&base_blf_sol, &level_cluster_ws) {
-                (Some(b), Some(c)) => b.strip_width().min(c.strip_width()),
-                (Some(b), None) => b.strip_width(),
-                (None, Some(c)) => c.strip_width(),
-                (None, None) => f32::INFINITY,
+
+            let primary_step90_tid = teams
+                .iter()
+                .position(|t| t.policy == RotationPolicy::Step90 && t.init_source == star_fam)
+                .or_else(|| teams.iter().position(|t| t.policy == RotationPolicy::Step90));
+            let secondary_step90_tid = if total_pieces > 850 {
+                teams.iter().enumerate().find_map(|(i, t)| {
+                    if t.policy == RotationPolicy::Step90 && Some(i) != primary_step90_tid {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
             };
+            let primary_cont_tid = teams
+                .iter()
+                .position(|t| t.policy == RotationPolicy::Continuous3D && t.init_source == star_fam)
+                .or_else(|| {
+                    teams
+                        .iter()
+                        .position(|t| t.policy == RotationPolicy::Continuous3D)
+                });
+
+            let mut team_inits: Vec<SPSolution> = Vec::with_capacity(teams.len());
+            let mut m_rank = 0usize;
+            let mut p_rank = 0usize;
+            let mut b_rank = 0usize;
+            for (tid, spec) in teams.iter().enumerate() {
+                let (mut sol, mut w) = match spec.init_source {
+                    InitSource::MultilevelMelt if !m_cands.is_empty() => {
+                        let pick = &m_cands[m_rank % m_cands.len()];
+                        m_rank += 1;
+                        pick.clone()
+                    }
+                    InitSource::Periodic if !p_cands.is_empty() => {
+                        let pick = &p_cands[p_rank % p_cands.len()];
+                        p_rank += 1;
+                        pick.clone()
+                    }
+                    InitSource::Blf if !b_cands.is_empty() => {
+                        let pick = &b_cands[b_rank % b_cands.len()];
+                        b_rank += 1;
+                        pick.clone()
+                    }
+                    _ => (star_sol.clone(), star_w),
+                };
+
+                // Rule 1: Guarantee W_star gets BOTH fast orthogonal (Step90) AND Continuous3D coverage!
+                if (Some(tid) == primary_step90_tid
+                    || Some(tid) == secondary_step90_tid
+                    || Some(tid) == primary_cont_tid)
+                    && w > star_w + 25.0
+                {
+                    sol = star_sol.clone();
+                    w = star_w;
+                }
+
+                // Quality Guardrail: never waste a core on a blown-up layout > 7.5% behind W_star.
+                if spec.init_source != InitSource::Blf && w > star_w * 1.075 {
+                    if let Some((bs, bw)) = b_cands.first()
+                        && *bw <= star_w * 1.05
+                    {
+                        sol = bs.clone();
+                    } else {
+                        sol = star_sol.clone();
+                    }
+                }
+                team_inits.push(sol);
+            }
+
+            let solved_flag = Arc::new(AtomicBool::new(false));
             let progress = GlobalLevelProgress::new(
                 l_target,
-                init_progress_w,
+                star_w,
                 level_budget_ms,
                 cfg.enable_early_bailout,
             );
             let winner: Mutex<Option<(SolutionOutput, CheckReport)>> = Mutex::new(None);
-            let first_blf_tid = teams.iter().position(|t| t.init_source == InitSource::Blf);
-            let has_oblique_cluster = cluster_pool.iter().any(|tpl| {
-                tpl.members.iter().any(|m| {
-                    let r = m.rel_dt.rotation().rem_euclid(std::f32::consts::FRAC_PI_2);
-                    r.min(std::f32::consts::FRAC_PI_2 - r) > 0.06
-                })
-            });
-            let first_melt_tid = teams
-                .iter()
-                .position(|t| t.init_source == InitSource::MultilevelMelt);
             let team_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
             std::thread::scope(|scope| {
-                for (tid, spec) in teams.iter().enumerate() {
+                for (tid, (spec, init_sol)) in teams.iter().zip(team_inits.into_iter()).enumerate() {
                     let shared_inst = &shared_inst;
                     let solved_flag = &solved_flag;
                     let progress = &progress;
                     let winner = &winner;
                     let team_errors = &team_errors;
-                    let tile_pool = &tile_pool;
-                    let cluster_pool = &cluster_pool;
-                    let base_items = &init.base_items;
                     let step90_cache = &init.step90_cache;
                     let axis4_cache = &init.axis4_cache;
                     let axis8_cache = effective_axis8_cache;
-                    let base_blf_ref = &base_blf_sol;
-                    let level_cluster_ws_ref = &level_cluster_ws;
-                    let melt_rank = teams[..tid]
-                        .iter()
-                        .filter(|t| t.init_source == InitSource::MultilevelMelt)
-                        .count();
-                    let periodic_rank = teams[..tid]
-                        .iter()
-                        .filter(|t| t.init_source == InitSource::Periodic && t.policy == spec.policy)
-                        .count();
                     let allow_elite_follow =
                         (tid + 1 == teams.len()) && teams.len() >= 5 && spec.team_threads == 1;
 
@@ -860,7 +1202,8 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                                 {
                                     return Ok(());
                                 }
-                                let cache = match spec.policy {
+                                let run_policy = spec.policy;
+                                let run_cache = match run_policy {
                                     RotationPolicy::Step90 => step90_cache,
                                     RotationPolicy::Axis4 => axis4_cache,
                                     RotationPolicy::Axis8 | RotationPolicy::Continuous3D => {
@@ -873,173 +1216,6 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                                     ^ ((tid as u64)
                                         .wrapping_add(1)
                                         .wrapping_mul(0xBF58_476D_1CE4_E5B9));
-                                let (ord, bias, obj) = diversity_config(tid, team_seed);
-
-                                let mut init_sol_opt: Option<SPSolution> = None;
-                                let mut used_melt_ws = false;
-
-                                if spec.init_source == InitSource::MultilevelMelt
-                                    && !cluster_pool.is_empty()
-                                {
-                                    // Rotate melt workers across defragmented Mode 0, Horizontal-Lane Modes 3 & 4, and Mode 1/2!
-                                    let cl_modes = [0usize, 3, 4, 1, 2];
-                                    let cl_mode = cl_modes[melt_rank % cl_modes.len()];
-                                    let ws_pair = if (Some(tid) == first_melt_tid
-                                        || melt_rank == 0)
-                                        && let Some(ref csol) = *level_cluster_ws_ref
-                                    {
-                                        Some((csol.clone(), csol.strip_width(), Vec::new()))
-                                    } else {
-                                        construct_cluster_blf(
-                                            pre,
-                                            base_items,
-                                            cluster_pool,
-                                            cache,
-                                            n_try,
-                                            None,
-                                            cl_mode,
-                                            Some(level_deadline),
-                                        )?
-                                    };
-                                    if let Some((mut m_sol, mut m_w, pcs)) = ws_pair {
-                                        // Only run short Macro-GLS on alternate melt teams when width is still > 3% over target,
-                                        // so the primary melt team enters full GLS immediately.
-                                        if melt_rank % 2 == 1
-                                            && m_w > l_target * 1.03
-                                            && !pcs.is_empty()
-                                            && total_pieces >= 120
-                                        {
-                                            let rem = level_deadline.saturating_duration_since(Instant::now());
-                                            let m_dead = Instant::now() + rem.mul_f64(0.06).min(Duration::from_millis(800));
-                                            let (ref_sol, ref_w) = macro_gls_refine(
-                                                pre,
-                                                shared_inst,
-                                                m_sol,
-                                                cluster_pool,
-                                                &pcs,
-                                                cache,
-                                                team_seed,
-                                                m_dead,
-                                            )?;
-                                            m_sol = ref_sol;
-                                            m_w = ref_w;
-                                        }
-                                        let accepted = m_w <= base_blf_w * 1.02;
-                                        if trace_enabled() {
-                                            eprintln!(
-                                                "[TEAM t={tid}] melt ws n={n_try} pol={:?} m_w={m_w:.1} vs blf={base_blf_w:.1} accepted={accepted}",
-                                                spec.policy
-                                            );
-                                        }
-                                        if accepted {
-                                            init_sol_opt = Some(m_sol);
-                                            used_melt_ws = true;
-                                        }
-                                    }
-                                }
-
-                                if init_sol_opt.is_none()
-                                    && spec.init_source == InitSource::Periodic
-                                    && !tile_pool.is_empty()
-                                {
-                                    let matching: Vec<_> = tile_pool
-                                        .iter()
-                                        .filter(|t| match spec.policy {
-                                            RotationPolicy::Step90 => {
-                                                t.policy == RotationPolicy::Step90
-                                            }
-                                            RotationPolicy::Axis4 => {
-                                                t.policy == RotationPolicy::Axis4
-                                            }
-                                            RotationPolicy::Axis8 => {
-                                                t.policy == RotationPolicy::Axis8
-                                                    || t.policy == RotationPolicy::Step90
-                                            }
-                                            RotationPolicy::Continuous3D => true,
-                                        })
-                                        .collect();
-                                    if !matching.is_empty() {
-                                        let tile = matching[periodic_rank % matching.len()];
-                                        if let Some((p_sol, p_w)) = build_warm_start_from_tile(
-                                            pre,
-                                            shared_inst,
-                                            tile,
-                                            n_try,
-                                            cache,
-                                            spec.policy,
-                                            ord,
-                                            bias,
-                                            Some(level_deadline),
-                                        )? {
-                                            let accepted = p_w <= base_blf_w * 1.02;
-                                            if trace_enabled() {
-                                                eprintln!(
-                                                    "[TEAM t={tid}] periodic ws n={n_try} pol={:?} tile_pol={:?} p_w={p_w:.1} vs blf={base_blf_w:.1} accepted={accepted}",
-                                                    spec.policy, tile.policy
-                                                );
-                                            }
-                                            if accepted {
-                                                init_sol_opt = Some(p_sol);
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if init_sol_opt.is_none() {
-                                    if Some(tid) == first_blf_tid
-                                        && let Some(ref bsol) = *base_blf_ref
-                                    {
-                                        init_sol_opt = Some(bsol.clone());
-                                    } else {
-                                        init_sol_opt = match construct_blf_layout(
-                                            pre,
-                                            shared_inst,
-                                            cache,
-                                            ord,
-                                            bias,
-                                            obj,
-                                            None,
-                                            Some(level_deadline),
-                                        )? {
-                                            Some((sol, _)) => Some(sol),
-                                            None => base_blf_ref.clone(),
-                                        };
-                                    }
-                                }
-
-                                if solved_flag.load(Ordering::Acquire) {
-                                    return Ok(());
-                                }
-                                let Some(init_sol) = init_sol_opt else {
-                                    return Ok(());
-                                };
-
-                                if init_sol.strip_width() <= l_target
-                                    && let Some((out, rep)) =
-                                        export_and_verify_case_a(pre, &init_sol, n_try)?
-                                {
-                                    let mut guard =
-                                        winner.lock().unwrap_or_else(|p| p.into_inner());
-                                    if guard.is_none() {
-                                        *guard = Some((out, rep));
-                                    }
-                                    solved_flag.store(true, Ordering::Release);
-                                    return Ok(());
-                                }
-
-                                let run_policy = if used_melt_ws
-                                    && has_oblique_cluster
-                                    && (spec.policy == RotationPolicy::Continuous3D || melt_rank % 2 == 1)
-                                {
-                                    RotationPolicy::Continuous3D
-                                } else {
-                                    spec.policy
-                                };
-                                let run_cache = if run_policy == RotationPolicy::Continuous3D {
-                                    axis8_cache.unwrap_or(cache)
-                                } else {
-                                    cache
-                                };
 
                                 if let Some((out, rep)) = run_gls_team(
                                     pre,
