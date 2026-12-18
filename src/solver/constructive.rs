@@ -83,6 +83,7 @@ pub struct PieceOrientCache {
 impl PieceOrientCache {
     pub fn build(pre: &PreprocessedProblem, instance: &SPInstance, policy: RotationPolicy) -> Self {
         let w_jagua = pre.w_jagua_case_a();
+        let l_target = pre.l_target_case_a();
         let n_types = pre.pieces.len();
         let mut angles_by_type = Vec::with_capacity(n_types);
         let mut is_circle = Vec::with_capacity(n_types);
@@ -120,13 +121,18 @@ impl PieceOrientCache {
                 }
             };
 
+            let fits_sheet = |rot_bbox: Rect| -> bool {
+                rot_bbox.height() + 2.0 * EPS_IN <= w_jagua
+                    && rot_bbox.width() + 2.0 * EPS_IN <= l_target
+            };
+
             let filter_angles = |angles: &[f32]| -> Vec<RotatedAngle> {
                 angles
                     .iter()
                     .copied()
                     .filter_map(|theta| {
                         let rot_bbox = rotated_bbox_fast(shape_cd, theta);
-                        if rot_bbox.height() + 2.0 * EPS_IN <= w_jagua {
+                        if fits_sheet(rot_bbox) {
                             Some(RotatedAngle { theta, rot_bbox })
                         } else {
                             None
@@ -155,14 +161,50 @@ impl PieceOrientCache {
             }
 
             if valid.is_empty() && !circle {
-                // Final fallback for extreme aspect ratios in hidden tests: scan every 10 degrees.
-                for k in 0..36 {
-                    let theta = (k as f32) * (TWO_PI / 36.0);
+                // Final fallback for diagonal-only rods & extreme aspect ratios:
+                // probe exact diagonal angles around atan2(w_jagua, l_target) plus a fine 0.25-deg scan.
+                let theta0 = (piece.min_rect_angle as f32).rem_euclid(TWO_PI);
+                let diag_ang = w_jagua.atan2(l_target);
+                let mut candidates: Vec<RotatedAngle> = Vec::new();
+                let mut push_cand = |raw_th: f32| {
+                    let theta = raw_th.rem_euclid(TWO_PI);
+                    if candidates.iter().any(|ra| {
+                        let d = (ra.theta - theta).abs();
+                        d.min(TWO_PI - d) < 0.008
+                    }) {
+                        return;
+                    }
                     let rot_bbox = rotated_bbox_fast(shape_cd, theta);
-                    if rot_bbox.height() + 2.0 * EPS_IN <= w_jagua {
-                        valid.push(RotatedAngle { theta, rot_bbox });
+                    if fits_sheet(rot_bbox) {
+                        candidates.push(RotatedAngle { theta, rot_bbox });
+                    }
+                };
+                for base in [0.0_f32, theta0] {
+                    for off_deg in [0.0_f32, 0.25, 0.5, 1.0, 1.5, 2.0] {
+                        let a = (diag_ang - off_deg.to_radians()).max(0.0);
+                        for signed in [base + a, base - a] {
+                            push_cand(signed);
+                            push_cand(signed + PI);
+                        }
                     }
                 }
+                for k in 0..720 {
+                    let th = (k as f32) * (PI / 720.0);
+                    let rot_bbox = rotated_bbox_fast(shape_cd, th);
+                    if fits_sheet(rot_bbox) {
+                        push_cand(th);
+                        push_cand(th + PI);
+                    }
+                }
+                // Keep up to 16 tightest-height orientations (ensuring diagonal rods pack densely & fast).
+                candidates.sort_by(|a, b| {
+                    a.rot_bbox
+                        .height()
+                        .total_cmp(&b.rot_bbox.height())
+                        .then_with(|| a.rot_bbox.width().total_cmp(&b.rot_bbox.width()))
+                });
+                candidates.truncate(16);
+                valid = candidates;
             }
 
             angles_by_type.push(valid);
@@ -213,6 +255,7 @@ impl PieceOrientCache {
         extra_by_type: &[Vec<f32>],
     ) -> Self {
         let w_jagua = pre.w_jagua_case_a();
+        let l_target = pre.l_target_case_a();
         let mut out = self.clone();
         for (t, extras) in extra_by_type.iter().enumerate() {
             if t >= out.angles_by_type.len() || out.is_circle[t] || extras.is_empty() {
@@ -230,7 +273,9 @@ impl PieceOrientCache {
                     continue;
                 }
                 let rot_bbox = rotated_bbox_fast(shape_cd, th);
-                if rot_bbox.height() + 2.0 * EPS_IN <= w_jagua {
+                if rot_bbox.height() + 2.0 * EPS_IN <= w_jagua
+                    && rot_bbox.width() + 2.0 * EPS_IN <= l_target
+                {
                     list.push(RotatedAngle { theta: th, rot_bbox });
                 }
             }
@@ -1023,10 +1068,13 @@ pub fn repack_tail_blf(
     Ok(best)
 }
 
-/// Targeted Near-Target Ruin-and-Recreate LNS:
-/// Excavates the rightmost protruding tail items plus up to 3 items bordering the largest
-/// internal low-density pocket (`x < 0.85 * l_target`), keeping intact clusters frozen, and
-/// repacks only those excavated items via exact multi-order CDE BLF within a strict 150 ms cap.
+/// Targeted Near-Target Ruin-and-Recreate LNS (Seam-Band Compaction + Tail/Cavity Pocket):
+/// In the razor/near-target zone (`w <= l_target * 1.018`), tries:
+/// (A) Vertical seam-band compaction: excavates items crossing a low-density internal vertical seam,
+///     rigidly shifts the right block leftward into the freed corridor, and repacks the seam items
+///     via capped multi-order exact CDE BLF; and
+/// (B) Tail + cavity pocket LNS: excavates protruding tail items plus items bordering a low-density
+///     internal pocket and repacks via capped multi-order exact CDE BLF within a strict 210 ms cap.
 pub fn ruin_recreate_near_target(
     pre: &PreprocessedProblem,
     instance: &SPInstance,
@@ -1039,13 +1087,13 @@ pub fn ruin_recreate_near_target(
     let l_target = pre.l_target_case_a();
     if !orig_w.is_finite()
         || orig_w <= l_target
-        || orig_w > l_target * 1.016
+        || orig_w > l_target * 1.018
         || should_abort(Some(deadline))
     {
         return Ok(None);
     }
 
-    let lns_deadline = deadline.min(Instant::now() + Duration::from_millis(150));
+    let lns_deadline = deadline.min(Instant::now() + Duration::from_millis(210));
     let mut probe = SPProblem::new(instance.clone())?;
     probe.restore(sol);
     let n_placed = probe.n_placed_items();
@@ -1064,20 +1112,9 @@ pub fn ruin_recreate_near_target(
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    let base_tail = (n_placed / 18).clamp(4, 14);
-    let mut ruin_pks: Vec<PItemKey> = Vec::with_capacity(20);
-    for &(pk, x_max, _, _) in &ranked {
-        if ruin_pks.len() < base_tail || (x_max > l_target - 8.0 && ruin_pks.len() < 16) {
-            ruin_pks.push(pk);
-        } else {
-            break;
-        }
-    }
-
-    // Locate lowest-occupancy internal cell in a 15x4 grid over [0, 0.85 * l_target] x [0, w_jagua]
-    // and excavate up to 3 non-tail pieces bordering that pocket so tail pieces can jump inward.
+    // Build 15x4 occupancy grid over [0, 0.88 * l_target] x [0, w_jagua] for both seam & pocket discovery.
     let w_jagua = pre.w_jagua_case_a().max(1.0);
-    let x_lim = (l_target * 0.85).max(1.0);
+    let x_lim = (l_target * 0.88).max(1.0);
     const GX: usize = 15;
     const GY: usize = 4;
     let mut occ = [0.0_f32; GX * GY];
@@ -1099,21 +1136,163 @@ pub fn ruin_recreate_near_target(
             }
         }
     }
-    let mut best_cell = 0usize;
-    let mut best_occ = f32::INFINITY;
-    for (ci, &v) in occ.iter().enumerate() {
-        if v < best_occ {
-            best_occ = v;
-            best_cell = ci;
+
+    let mut best: Option<(SPSolution, f32)> = None;
+    let gap = (orig_w - l_target).max(0.0);
+
+    // Plan A: Vertical Seam-Band Compaction LNS.
+    let seam_cap = if gap <= 24.0 {
+        l_target
+    } else {
+        (orig_w - (gap * 0.55).clamp(8.0, 32.0)).max(l_target)
+    };
+    let shift = (orig_w - seam_cap).max(0.0);
+    if shift >= 0.25 && !should_abort(Some(lns_deadline)) {
+        let mut cols: Vec<(usize, f32)> = (1..(GX - 1))
+            .map(|ix| {
+                let col_sum: f32 = (0..GY).map(|iy| occ[iy * GX + ix]).sum();
+                (ix, col_sum)
+            })
+            .collect();
+        cols.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+        let start_rank = (seed as usize) % 2;
+        let mut chosen_seam: Option<(f32, f32, Vec<PItemKey>)> = None;
+        for step_k in 0..4usize.min(cols.len()) {
+            let (ix, _) = cols[(start_rank + step_k) % cols.len()];
+            let x_mid = (ix as f32 + 0.5) * cell_w;
+            for half_w in [(0.5 * shift + 12.0).max(20.0), (0.5 * shift + 2.0).max(8.0)] {
+                let x_lo = x_mid - half_w;
+                let x_hi = x_mid + half_w;
+                if x_lo < EPS_IN + 1.0 || x_hi > orig_w - EPS_IN || (x_hi - x_lo) <= shift + 0.5 {
+                    continue;
+                }
+                let crossing: Vec<PItemKey> = ranked
+                    .iter()
+                    .filter_map(|&(pk, _, bb, _)| {
+                        if bb.x_max > x_lo && bb.x_min < x_hi {
+                            Some(pk)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if (4..=22).contains(&crossing.len()) {
+                    chosen_seam = Some((x_lo, x_hi, crossing));
+                    break;
+                }
+            }
+            if chosen_seam.is_some() {
+                break;
+            }
+        }
+
+        if let Some((_x_lo, x_hi, seam_pks)) = chosen_seam {
+            let mut seam_base = probe.clone();
+            for &pk in &seam_pks {
+                seam_base.remove_item(pk);
+            }
+            let right_items: Vec<(PItemKey, usize, DTransformation, Rect)> = seam_base
+                .layout()
+                .placed_items()
+                .iter()
+                .filter_map(|(pk, pi)| {
+                    let bb = pi.shape().bbox();
+                    if bb.x_min >= x_hi - 0.1 {
+                        Some((pk, pi.item().idx(), pi.d_transf(), bb))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for &(pk, _, _, _) in &right_items {
+                seam_base.remove_item(pk);
+            }
+            for &(_, tidx, dt, bb) in &right_items {
+                if bb.x_min - shift >= EPS_IN && bb.x_max - shift <= seam_cap - EPS_IN {
+                    let (tx, ty) = dt.translation();
+                    seam_base.place_item(SPPlacement {
+                        item_idx: tidx,
+                        d_transf: DTransformation::new(dt.rotation(), (tx - shift, ty)),
+                    });
+                }
+            }
+            let total_excavated: usize = seam_base.item_demand_qtys().iter().sum();
+            let seam_ready = total_excavated > 0
+                && total_excavated <= 24
+                && seam_base.layout().is_collision_free()
+                && seam_base
+                    .layout()
+                    .placed_items()
+                    .values()
+                    .all(|pi| pi.shape().bbox().x_max <= seam_cap - EPS_IN)
+                && seam_base.change_strip_width(seam_cap).is_ok();
+
+            if seam_ready {
+                let seam_combos = [
+                    (OrderStrategy::AreaDesc, VerticalBias::BottomLeft, BlfObjective::MinXMax),
+                    (OrderStrategy::ConcaveFirst, VerticalBias::TopLeft, BlfObjective::MinXMin),
+                    (OrderStrategy::DiameterDesc, VerticalBias::Alternating, BlfObjective::MinXMax),
+                    (
+                        OrderStrategy::Jittered(seed ^ 0x5EA3_BA4D),
+                        VerticalBias::TopLeft,
+                        BlfObjective::MinXMin,
+                    ),
+                ];
+                for &(ord, bias, obj) in &seam_combos {
+                    if should_abort(Some(lns_deadline)) {
+                        break;
+                    }
+                    let mut prob = seam_base.clone();
+                    if let Ok(Some((cand_sol, cand_w))) = construct_blf_remaining_inner(
+                        pre,
+                        &mut prob,
+                        cache,
+                        ord,
+                        bias,
+                        obj,
+                        Some(seam_cap),
+                        Some(lns_deadline),
+                    ) && prob.item_demand_qtys().iter().all(|&q| q == 0)
+                        && (cand_w <= l_target || cand_w < orig_w - 0.25)
+                    {
+                        if cand_w <= l_target {
+                            return Ok(Some((cand_sol, cand_w)));
+                        }
+                        if best.as_ref().is_none_or(|(_, bw)| cand_w < *bw) {
+                            best = Some((cand_sol, cand_w));
+                        }
+                    }
+                }
+            }
         }
     }
-    let cx0 = (best_cell % GX) as f32 * cell_w - 0.35 * cell_w;
-    let cx1 = ((best_cell % GX) + 1) as f32 * cell_w + 0.35 * cell_w;
-    let cy0 = (best_cell / GX) as f32 * cell_h - 0.35 * cell_h;
-    let cy1 = ((best_cell / GX) + 1) as f32 * cell_h + 0.35 * cell_h;
+
+    if should_abort(Some(lns_deadline)) {
+        return Ok(best);
+    }
+
+    // Plan B: Protruding Tail + Internal Low-Density Pocket LNS.
+    let base_tail = (n_placed / 16).clamp(5, 14);
+    let mut ruin_pks: Vec<PItemKey> = Vec::with_capacity(22);
+    for &(pk, x_max, _, _) in &ranked {
+        if ruin_pks.len() < base_tail || (x_max > l_target - 15.0 && ruin_pks.len() < 14) {
+            ruin_pks.push(pk);
+        } else {
+            break;
+        }
+    }
+
+    let mut ranked_cells: Vec<(usize, f32)> = occ.iter().copied().enumerate().collect();
+    ranked_cells.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let best_cell = ranked_cells[(seed as usize) % ranked_cells.len().min(2)].0;
+    let cx0 = (best_cell % GX) as f32 * cell_w - 0.45 * cell_w;
+    let cx1 = ((best_cell % GX) + 1) as f32 * cell_w + 0.45 * cell_w;
+    let cy0 = (best_cell / GX) as f32 * cell_h - 0.45 * cell_h;
+    let cy1 = ((best_cell / GX) + 1) as f32 * cell_h + 0.45 * cell_h;
     let mut cav_added = 0usize;
     for &(pk, _, bb, _) in &ranked {
-        if cav_added >= 3 {
+        if cav_added >= 6 || ruin_pks.len() >= 20 {
             break;
         }
         if ruin_pks.contains(&pk) {
@@ -1125,9 +1304,24 @@ pub fn ruin_recreate_near_target(
         }
     }
 
+    let tail_cap = if orig_w <= l_target + 0.35 {
+        l_target
+    } else {
+        (orig_w - 0.35).max(l_target)
+    };
+    let mut tail_base = probe;
+    for &pk in &ruin_pks {
+        tail_base.remove_item(pk);
+    }
+    if tail_base.change_strip_width(tail_cap).is_err() {
+        return Ok(best);
+    }
+
     let combos = [
         (OrderStrategy::AreaDesc, VerticalBias::BottomLeft, BlfObjective::MinXMax),
         (OrderStrategy::ConcaveFirst, VerticalBias::TopLeft, BlfObjective::MinXMax),
+        (OrderStrategy::DiameterDesc, VerticalBias::Alternating, BlfObjective::MinXMin),
+        (OrderStrategy::ConvexHullAreaDesc, VerticalBias::TopLeft, BlfObjective::MinXMin),
         (
             OrderStrategy::Jittered(seed ^ 0x4C4E_535F_7A11),
             VerticalBias::Alternating,
@@ -1135,23 +1329,22 @@ pub fn ruin_recreate_near_target(
         ),
     ];
 
-    let target_cap = (orig_w - 0.25).max(l_target);
-    let mut best: Option<(SPSolution, f32)> = None;
     for &(ord, bias, obj) in &combos {
         if should_abort(Some(lns_deadline)) {
             break;
         }
-        let mut prob = probe.clone();
-        for &pk in &ruin_pks {
-            prob.remove_item(pk);
-        }
-        if prob.change_strip_width(target_cap).is_err() {
-            continue;
-        }
-        if let Ok(Some((cand_sol, cand_w))) =
-            construct_blf_remaining(pre, &mut prob, cache, ord, bias, obj, Some(lns_deadline))
-            && prob.item_demand_qtys().iter().all(|&q| q == 0)
-            && cand_w < orig_w - 0.25
+        let mut prob = tail_base.clone();
+        if let Ok(Some((cand_sol, cand_w))) = construct_blf_remaining_inner(
+            pre,
+            &mut prob,
+            cache,
+            ord,
+            bias,
+            obj,
+            Some(tail_cap),
+            Some(lns_deadline),
+        ) && prob.item_demand_qtys().iter().all(|&q| q == 0)
+            && (cand_w <= l_target || cand_w < orig_w - 0.25)
         {
             if cand_w <= l_target {
                 return Ok(Some((cand_sol, cand_w)));

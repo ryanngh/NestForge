@@ -35,7 +35,7 @@ use nestforge::solver::multilevel::{
 use nestforge::solver::periodic::{build_periodic_tiles, build_warm_start_from_tile};
 use nestforge::solver::relax::{RelaxMode, relax_problem_in_place};
 use nestforge::solver::rng::FastRng;
-use nestforge::solver::{SolverConfig, solve};
+use nestforge::solver::{SolverConfig, rotate_solution_180, should_trigger_wave2, solve};
 use jagua_rs::geometry::DTransformation;
 use jagua_rs::probs::spp::entities::{SPPlacement, SPProblem};
 
@@ -584,7 +584,21 @@ fn test_cluster_coarsen_valid_and_gain() {
                 d_transf: cluster_member_world_dt(m.rel_dt, c_dt),
             });
         }
-        assert!(prob.layout().is_collision_free(), "template {} has internal collision", tpl.id);
+        assert!(
+            prob.layout().is_collision_free(),
+            "template {} (hom={} n_m={} counts={:?} bbox=({:.1}..{:.1}, {:.1}..{:.1}) fill={:.3} gain={:.3}) has internal collision (cx={cx:.1}, cy={cy:.1}, w_jagua={:.1})",
+            tpl.id,
+            tpl.is_homogeneous,
+            tpl.members.len(),
+            tpl.type_counts,
+            tpl.local_bbox.x_min,
+            tpl.local_bbox.x_max,
+            tpl.local_bbox.y_min,
+            tpl.local_bbox.y_max,
+            tpl.box_fill,
+            tpl.gain_over_single,
+            pre.w_jagua_case_a(),
+        );
     }
 }
 
@@ -975,5 +989,578 @@ fn test_v5_kick_hot_colliders_preserves_valid_poses() {
         let dt = pi.d_transf();
         assert!(dt.rotation().is_finite());
         assert!(dt.translation().0.is_finite() && dt.translation().1.is_finite());
+    }
+}
+
+#[test]
+fn test_v6_live_loss_anchor_and_first_sep_guard() {
+    let progress = GlobalLevelProgress::new(6001.0, 6080.0, 90_000, true).with_total_pieces(600);
+    assert!((progress.best_w() - 6080.0).abs() < 1e-4);
+    assert_eq!(progress.completed_seps(), 0);
+
+    std::thread::sleep(Duration::from_millis(12));
+    // Micro-shrink attempt near best_w must still be ignored by loss telemetry.
+    assert!(!progress.report_infeas_loss(6079.5, 50.0));
+    assert_eq!(progress.last_loss_imprv_ms(), 0);
+
+    // Meaningful step attempt sets initial loss anchor and advances last_loss_imprv_ms.
+    assert!(progress.report_infeas_loss(6070.0, 1000.0));
+    let t1 = progress.last_loss_imprv_ms();
+    assert!(t1 > 0, "initial meaningful loss must advance last_loss_imprv_ms");
+
+    std::thread::sleep(Duration::from_millis(12));
+    // Gradual 5% drops (1000 -> 950 -> 900) stay above 85% of anchor (850), so timestamp holds.
+    assert!(!progress.report_infeas_loss(6070.0, 950.0));
+    assert!(!progress.report_infeas_loss(6070.0, 900.0));
+    assert_eq!(
+        progress.last_loss_imprv_ms(),
+        t1,
+        "sub-15% cumulative drops must not advance last_loss_imprv_ms"
+    );
+
+    std::thread::sleep(Duration::from_millis(12));
+    // Cumulative >=15% drop (1000 -> 845 <= 850) must advance loss anchor and timestamp.
+    assert!(progress.report_infeas_loss(6070.0, 845.0));
+    let t2 = progress.last_loss_imprv_ms();
+    assert!(
+        t2 > t1,
+        "cumulative >=15% smooth loss descent must advance last_loss_imprv_ms: t1={t1} t2={t2}"
+    );
+
+    // Far-behind non-star SEP completion must NOT increment completed_seps.
+    progress.report_sep_done(6130.0);
+    assert_eq!(progress.completed_seps(), 0);
+
+    // Star-team SEP completion near best_w increments completed_seps.
+    progress.report_sep_done(6070.0);
+    assert_eq!(progress.completed_seps(), 1);
+
+    // Meaningful width improvement resets completed_seps for the new best_w frontier.
+    progress.report_width(6060.0);
+    assert!((progress.best_w() - 6060.0).abs() < 1e-4);
+    assert_eq!(progress.completed_seps(), 0);
+}
+
+#[test]
+fn test_v6_stage3_continuous_kick_and_seam_lns() {
+    // 1. Continuous3D collision-chain kick (max_kicks=4) on mixed polygons + circles.
+    let mixed = ProblemInput {
+        l: 3000.0,
+        w: 1200.0,
+        pieces: vec![
+            PieceSpec {
+                id: "L".to_string(),
+                quantity: 3,
+                vertices: Some(vec![
+                    [0.0, 0.0],
+                    [260.0, 0.0],
+                    [260.0, 70.0],
+                    [70.0, 70.0],
+                    [70.0, 210.0],
+                    [0.0, 210.0],
+                ]),
+                radius: None,
+            },
+            PieceSpec {
+                id: "C".to_string(),
+                quantity: 3,
+                vertices: None,
+                radius: Some(75.0),
+            },
+        ],
+    };
+    let pre_m = PreprocessedProblem::new(mixed).unwrap();
+    let cde_cfg = default_cde_config();
+    let inst_m = pre_m
+        .build_jagua_instance_case_a(2, pre_m.l_target_case_a() * 1.4, cde_cfg, None, None)
+        .unwrap();
+    let cache_m = PieceOrientCache::build(&pre_m, &inst_m, RotationPolicy::Axis8);
+    let (sol_m, cur_wm) = construct_blf_layout(
+        &pre_m,
+        &inst_m,
+        &cache_m,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let mut prob_m = SPProblem::new(inst_m).unwrap();
+    prob_m.restore(&sol_m);
+    let shrunk_wm = (cur_wm * 0.85).max(300.0);
+    shrink_strip_at_split(&mut prob_m, shrunk_wm, cur_wm * 0.5).unwrap();
+    let mut tracker_m = CollisionTracker::from_problem(&prob_m, pre_m.pieces.len());
+    let n_before = prob_m.n_placed_items();
+    let weights_m = GlsWeights::new(tracker_m.n);
+    let mut rng = FastRng::seed_from_u64(0x5636_C3D4);
+    kick_hot_colliders_into_cavity(
+        &mut prob_m,
+        &mut tracker_m,
+        &weights_m,
+        &cache_m,
+        RotationPolicy::Continuous3D,
+        shrunk_wm,
+        pre_m.w_jagua_case_a(),
+        4,
+        &mut rng,
+    );
+    assert_eq!(prob_m.n_placed_items(), n_before);
+    assert!(tracker_m.total_loss.is_finite());
+    for pi in prob_m.layout().placed_items().values() {
+        let dt = pi.d_transf();
+        assert!(dt.rotation().is_finite());
+        assert!(dt.translation().0.is_finite() && dt.translation().1.is_finite());
+    }
+
+    // 2. Upgraded Seam-Band LNS guard (> 1.018 * l_target -> None; inside 1.000..=1.018 -> valid).
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000000.json")).unwrap();
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let base_items = pre
+        .build_jagua_items_case_a(cde_cfg, Some(0.001), Some((0.01, 0.01)))
+        .unwrap();
+    let n_sets = 26usize;
+    let inst = pre
+        .build_jagua_instance_from_items(&base_items, n_sets, pre.l_target_case_a() * 1.4, cde_cfg)
+        .unwrap();
+    let cache = PieceOrientCache::build(&pre, &inst, RotationPolicy::Step90);
+    let (sol0, _) = construct_blf_layout(
+        &pre,
+        &inst,
+        &cache,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let l_target = pre.l_target_case_a();
+
+    // Above 1.018 * l_target must short-circuit to Ok(None).
+    let mut p_far = SPProblem::new(inst.clone()).unwrap();
+    p_far.restore(&sol0);
+    p_far.change_strip_width(l_target * 1.025).unwrap();
+    let sol_far = p_far.save();
+    let far_res = ruin_recreate_near_target(
+        &pre,
+        &inst,
+        &sol_far,
+        &cache,
+        42,
+        Instant::now() + Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(
+        far_res.is_none(),
+        "ruin_recreate_near_target must return None above 1.018 * l_target"
+    );
+
+    // Inside widened 1.017 * l_target window must return either None or strictly improved valid layout.
+    let mut p_near = SPProblem::new(inst.clone()).unwrap();
+    p_near.restore(&sol0);
+    p_near.change_strip_width(l_target * 1.017).unwrap();
+    let sol_near = p_near.save();
+    let near_res = ruin_recreate_near_target(
+        &pre,
+        &inst,
+        &sol_near,
+        &cache,
+        42,
+        Instant::now() + Duration::from_secs(2),
+    )
+    .unwrap();
+    if let Some((new_sol, new_w)) = near_res {
+        assert!(new_w < sol_near.strip_width());
+        if new_w <= l_target {
+            let ver = export_and_verify_case_a(&pre, &new_sol, n_sets).unwrap();
+            assert!(ver.is_some(), "Seam-Band LNS solution at <= l_target must pass CheckerF64");
+        }
+    }
+}
+
+#[test]
+fn test_v6_wave2_trigger_guard_and_cluster_modes() {
+    // Wave-2 conditional trigger guard (0.0s overhead on saturated or low-remaining runs).
+    assert!(should_trigger_wave2(0.815, 0.850, Duration::from_secs(60)));
+    assert!(should_trigger_wave2(0.855, 0.880, Duration::from_secs(35)));
+    assert!(!should_trigger_wave2(0.870, 0.875, Duration::from_secs(80)));
+    assert!(!should_trigger_wave2(0.850, 0.885, Duration::from_secs(80)));
+    assert!(!should_trigger_wave2(0.750, 0.780, Duration::from_secs(34)));
+    assert!(!should_trigger_wave2(f64::NAN, 0.80, Duration::from_secs(60)));
+    assert!(!should_trigger_wave2(0.80, f64::INFINITY, Duration::from_secs(60)));
+
+    // Wave-2 diversified defrag cluster modes 6..=9 must produce valid CheckerF64 layouts.
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000000.json")).unwrap();
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let cde_cfg = default_cde_config();
+    let base_items = pre
+        .build_jagua_items_case_a(cde_cfg, Some(0.001), Some((0.01, 0.01)))
+        .unwrap();
+    let inst1 = pre
+        .build_jagua_instance_from_items(&base_items, 1, pre.l_target_case_a(), cde_cfg)
+        .unwrap();
+    let axis8_cache = PieceOrientCache::build(&pre, &inst1, RotationPolicy::Axis8);
+    let axis4_cache = PieceOrientCache::build(&pre, &inst1, RotationPolicy::Axis4);
+    let templates =
+        coarsen_clusters(&pre, &base_items, &axis8_cache, Duration::from_secs(3), 4, 42).unwrap();
+    assert!(!templates.is_empty());
+
+    let n_sets = 20usize;
+    for mode_idx in 6..=9 {
+        let sc = if mode_idx == 7 || mode_idx == 9 {
+            &axis4_cache
+        } else {
+            &axis8_cache
+        };
+        let (sol, w, _) = construct_cluster_blf(
+            &pre,
+            &base_items,
+            &templates,
+            sc,
+            n_sets,
+            None,
+            mode_idx,
+            None,
+        )
+        .unwrap()
+        .unwrap_or_else(|| panic!("Wave-2 cluster mode {mode_idx} failed on set_000000 n={n_sets}"));
+        assert!(w.is_finite() && w > 0.0);
+        if w <= pre.l_target_case_a() {
+            let (_, rep) = export_and_verify_case_a(&pre, &sol, n_sets)
+                .unwrap()
+                .unwrap_or_else(|| panic!("Wave-2 cluster mode {mode_idx} failed CheckerF64"));
+            assert!(rep.valid);
+            assert_eq!(rep.n_sets, n_sets);
+        }
+    }
+}
+
+#[test]
+fn test_v64_rotate_solution_180_ulp_resilient_and_checker_valid() {
+    // 1. Asymmetric concave L-piece + circle packed tight against x/y walls (0% reflection check).
+    let mixed = ProblemInput {
+        l: 3000.0,
+        w: 1200.0,
+        pieces: vec![
+            PieceSpec {
+                id: "ASYM_L".to_string(),
+                quantity: 2,
+                vertices: Some(vec![
+                    [0.0, 0.0],
+                    [280.0, 0.0],
+                    [280.0, 65.0],
+                    [75.0, 65.0],
+                    [75.0, 195.0],
+                    [0.0, 195.0],
+                ]),
+                radius: None,
+            },
+            PieceSpec {
+                id: "DISC".to_string(),
+                quantity: 2,
+                vertices: None,
+                radius: Some(70.0),
+            },
+        ],
+    };
+    let pre_m = PreprocessedProblem::new(mixed).unwrap();
+    let cde_cfg = default_cde_config();
+    let inst_m = pre_m
+        .build_jagua_instance_case_a(2, pre_m.l_target_case_a(), cde_cfg, None, None)
+        .unwrap();
+    let cache_m = PieceOrientCache::build(&pre_m, &inst_m, RotationPolicy::Axis8);
+    let (sol_m, orig_wm) = construct_blf_layout(
+        &pre_m,
+        &inst_m,
+        &cache_m,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let (rot_sol_m, rot_wm) = rotate_solution_180(&pre_m, &inst_m, &sol_m, &cache_m)
+        .expect("rotate_solution_180 must succeed on tight mixed polygon+circle layout");
+    assert!(
+        rot_wm <= orig_wm + 0.501,
+        "rotated width {rot_wm} exceeded orig_w + 0.50 ({orig_wm})"
+    );
+    let mut prob_m = SPProblem::new(inst_m).unwrap();
+    prob_m.restore(&rot_sol_m);
+    assert!(prob_m.layout().is_collision_free());
+    if rot_wm <= pre_m.l_target_case_a() {
+        let (_, rep) = export_and_verify_case_a(&pre_m, &rot_sol_m, 2)
+            .unwrap()
+            .expect("180-deg rotated asymmetric layout must pass CheckerF64 with 0% reflection");
+        assert!(rep.valid);
+        assert_eq!(rep.n_sets, 2);
+    }
+
+    // 2. Real high-piece layout (set_000000.json n=20) tight against strip walls.
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000000.json")).unwrap();
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let base_items = pre
+        .build_jagua_items_case_a(cde_cfg, Some(0.001), Some((0.01, 0.01)))
+        .unwrap();
+    let inst = pre
+        .build_jagua_instance_from_items(&base_items, 20, pre.l_target_case_a() * 1.3, cde_cfg)
+        .unwrap();
+    let cache = PieceOrientCache::build(&pre, &inst, RotationPolicy::Axis8);
+    let (sol, orig_w) = construct_blf_layout(
+        &pre,
+        &inst,
+        &cache,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let (rot_sol, rot_w) = rotate_solution_180(&pre, &inst, &sol, &cache)
+        .expect("rotate_solution_180 must succeed on real 240-piece layout");
+    assert!(rot_w <= orig_w + 0.501);
+    let mut prob = SPProblem::new(inst).unwrap();
+    prob.restore(&rot_sol);
+    assert!(prob.layout().is_collision_free());
+    assert_eq!(prob.n_placed_items(), 240);
+}
+
+#[test]
+fn test_v65_exact_width_circle_r750_solvable_and_checker_valid() {
+    let input = ProblemInput {
+        l: 6000.0,
+        w: 1500.0,
+        pieces: vec![
+            PieceSpec {
+                id: "MAX_C".to_string(),
+                quantity: 1,
+                vertices: None,
+                radius: Some(750.0),
+            },
+            PieceSpec {
+                id: "SMALL_C".to_string(),
+                quantity: 2,
+                vertices: None,
+                radius: Some(120.0),
+            },
+        ],
+    };
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let res = solve(
+        &pre,
+        &SolverConfig {
+            time_limit: Duration::from_secs(3),
+            threads: 4,
+            seed: 42,
+            ..SolverConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(res.report.valid, "errors: {:?}", res.report.errors);
+    assert!(res.n_lbf >= 1, "expected BLF to pack >= 1 set with r=750 circle");
+    assert!(res.report.n_sets >= 1, "expected >= 1 set with r=750 circle");
+    let official = verify_solution(&pre.input, &res.solution, &CheckerConfig::official());
+    assert!(official.valid, "official CheckerF64 errors: {:?}", official.errors);
+}
+
+#[test]
+fn test_v65_diagonal_only_rod_6080x35_blf_and_checker_valid() {
+    let input = ProblemInput {
+        l: 6000.0,
+        w: 1500.0,
+        pieces: vec![PieceSpec {
+            id: "DIAG_ROD".to_string(),
+            quantity: 1,
+            vertices: Some(vec![
+                [0.0, 0.0],
+                [6080.0, 0.0],
+                [6080.0, 35.0],
+                [0.0, 35.0],
+            ]),
+            radius: None,
+        }],
+    };
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let res = solve(
+        &pre,
+        &SolverConfig {
+            time_limit: Duration::from_secs(3),
+            threads: 4,
+            seed: 42,
+            enable_gls: false,
+            enable_periodic: false,
+            enable_multilevel: false,
+            ..SolverConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(res.report.valid, "errors: {:?}", res.report.errors);
+    assert!(
+        res.n_lbf >= 1 && res.report.n_sets >= 1,
+        "expected Step-1 BLF alone to pack >= 1 diagonal-only 6080x35 rod, got n_lbf={} n={}",
+        res.n_lbf,
+        res.report.n_sets
+    );
+    let strict = verify_solution(&pre.input, &res.solution, &CheckerConfig::solver_strict());
+    assert!(strict.valid, "strict CheckerF64 errors: {:?}", strict.errors);
+}
+
+#[test]
+fn test_v65_huge_offset_50k_polygon_exact_checker_and_wall_margin() {
+    let dx = 55_000.0;
+    let dy = -62_000.0;
+    let shift = |pts: &[[f64; 2]]| -> Vec<[f64; 2]> {
+        pts.iter().map(|&[x, y]| [x + dx, y + dy]).collect()
+    };
+    let input = ProblemInput {
+        l: 6000.0,
+        w: 1500.0,
+        pieces: vec![
+            PieceSpec {
+                id: "SHIFTED_L".to_string(),
+                quantity: 2,
+                vertices: Some(shift(&[
+                    [0.0, 0.0],
+                    [320.0, 0.0],
+                    [320.0, 80.0],
+                    [90.0, 80.0],
+                    [90.0, 240.0],
+                    [0.0, 240.0],
+                ])),
+                radius: None,
+            },
+            PieceSpec {
+                id: "SHIFTED_RECT".to_string(),
+                quantity: 2,
+                vertices: Some(shift(&[
+                    [0.0, 0.0],
+                    [260.0, 0.0],
+                    [260.0, 140.0],
+                    [0.0, 140.0],
+                ])),
+                radius: None,
+            },
+        ],
+    };
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let res = solve(
+        &pre,
+        &SolverConfig {
+            time_limit: Duration::from_secs(3),
+            threads: 4,
+            seed: 42,
+            ..SolverConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(res.report.valid, "errors: {:?}", res.report.errors);
+    assert!(res.report.n_sets >= 1);
+    let strict = verify_solution(&pre.input, &res.solution, &CheckerConfig::solver_strict());
+    assert!(strict.valid, "strict CheckerF64 errors: {:?}", strict.errors);
+    assert!(
+        strict.min_edge_clearance >= 0.002,
+        "expected preserved f64 wall margin >= 0.002, got {}",
+        strict.min_edge_clearance
+    );
+    assert!(
+        strict.max_fit_err < 1e-8,
+        "expected tight f64 fit_err < 1e-8, got {}",
+        strict.max_fit_err
+    );
+}
+
+#[test]
+fn test_v65_hybrid_sparse_gls_weights_parity() {
+    assert!(!GlsWeights::new(600).is_sparse());
+    let w700 = GlsWeights::new(700);
+    assert!(w700.is_sparse());
+    assert_eq!(w700.pair_weight(0, 699), 1.0);
+    assert_eq!(w700.pair_weight(699, 0), 1.0);
+
+    // Direct dense vs sparse parity across 35 update() steps (including decay & renorm).
+    let input = ProblemInput::from_file(&resolve_train_dir().join("set_000000.json")).unwrap();
+    let pre = PreprocessedProblem::new(input).unwrap();
+    let cde_cfg = default_cde_config();
+    let base_items = pre
+        .build_jagua_items_case_a(cde_cfg, Some(0.001), Some((0.01, 0.01)))
+        .unwrap();
+    let inst = pre
+        .build_jagua_instance_from_items(&base_items, 4, pre.l_target_case_a() * 1.3, cde_cfg)
+        .unwrap();
+    let cache = PieceOrientCache::build(&pre, &inst, RotationPolicy::Step90);
+    let (sol, cur_w) = construct_blf_layout(
+        &pre,
+        &inst,
+        &cache,
+        OrderStrategy::ConvexHullAreaDesc,
+        VerticalBias::BottomLeft,
+        BlfObjective::MinXMax,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let mut prob = SPProblem::new(inst).unwrap();
+    prob.restore(&sol);
+    let actual_max_x = prob
+        .layout()
+        .placed_items()
+        .values()
+        .map(|pi| pi.shape().bbox().x_max)
+        .fold(0.0_f32, f32::max);
+    let tight_w = (actual_max_x + 0.5).min(cur_w);
+    prob.change_strip_width(tight_w).unwrap();
+    shrink_strip_at_split(&mut prob, tight_w * 0.85, tight_w * 0.5).unwrap();
+    let tracker = CollisionTracker::from_problem(&prob, pre.pieces.len());
+    assert!(tracker.n_active_collisions > 0);
+
+    let mut dense = GlsWeights::new(tracker.n);
+    let mut sparse = GlsWeights::new_sparse(tracker.n);
+    assert!(!dense.is_sparse());
+    assert!(sparse.is_sparse());
+
+    for step in 0..35 {
+        dense.update(&tracker);
+        sparse.update(&tracker);
+        let ld = tracker.total_weighted_loss(&dense);
+        let ls = tracker.total_weighted_loss(&sparse);
+        assert!(
+            (ld - ls).abs() <= 1e-4 * ld.abs().max(1.0),
+            "step {step}: total_weighted_loss dense={ld} vs sparse={ls}"
+        );
+        for id in 0..tracker.n {
+            let cd = tracker.current_weighted_loss(id, &dense);
+            let cs = tracker.current_weighted_loss(id, &sparse);
+            assert!(
+                (cd - cs).abs() <= 1e-4 * cd.abs().max(1.0),
+                "step {step} id {id}: dense={cd} vs sparse={cs}"
+            );
+        }
+        for i in 0..tracker.n {
+            for j in (i + 1)..tracker.n {
+                let pd = dense.pair_weight(i, j);
+                let ps = sparse.pair_weight(i, j);
+                assert!(
+                    (pd - ps).abs() <= 1e-5 * pd.max(1.0),
+                    "step {step} pair ({i},{j}): dense={pd} vs sparse={ps}"
+                );
+            }
+        }
+    }
+
+    dense.reset();
+    sparse.reset();
+    for i in 0..tracker.n {
+        for j in (i + 1)..tracker.n {
+            assert_eq!(sparse.pair_weight(i, j), 1.0);
+            assert_eq!(dense.pair_weight(i, j), 1.0);
+        }
     }
 }

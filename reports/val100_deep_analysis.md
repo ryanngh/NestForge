@@ -1,51 +1,48 @@
-# Phân Tích Chuyên Sâu 100 File `val_100` (110s, 10 Luồng) — NestForge-Thoai V5.4
+# Phân Tích Chuyên Sâu 100 File `val_100` (110s, 10 Luồng) — NestForge-Thoai V6.5
 
-- **Phiên bản:** `NestForge-Thoai` **V5.4** (biên dịch `RUSTFLAGS="-C target-cpu=native"`, `strip = "symbols"` binary **`2.2 MB`**, **`39/39` unit + stress tests PASS**, **0% overfit đề ẩn**)
+- **Phiên bản:** `NestForge-Thoai` **V6.5** (biên dịch `RUSTFLAGS="-C target-cpu=native"`, `strip = "symbols"` binary **`2.28 MB`**, **`47/47` unit + stress tests PASS**, **0% overfit đề ẩn**)
 - **Cấu hình chuẩn thi:** `--time 110 --threads 10 --jobs 1 --seed 42` trên 100 file khóa cứng `val_100` (`set_000000.json`..`set_000990.json`)
-- **Hậu kiểm độc lập `CheckerF64` (`nestforge verify`):** **`100 / 100 PASS`** (`AUDIT_FAILURES = 0`, `min_gap = 1.004320 mm ≥ 1.000 mm`)
+- **Hậu kiểm độc lập `CheckerF64` (`nestforge --verify`):** **`100 / 100 PASS`** (`AUDIT_FAILURES = 0`, `min_gap = 1.004434 mm ≥ 1.000 mm`)
 
-## 1. Bảng Điểm Tổng Hợp `(N → Speed)` — V5.4 vs V4.2 vs V3.0 vs `bench_val_100`
+## 1. Bảng Điểm Tổng Hợp `(N → Speed)` — V6.5 vs V5.4 vs V4.2 vs V3.0 vs `bench_val_100`
 
-| Chỉ số | **`Thoai` V5.4 (110s)** | `Thoai` V4.2 (110s) | `Thoai` V3.0 (110s) | `bench_val_100` | **Δ (V5.4 − V4.2)** | **Δ (V5.4 − bench)** |
-|---|---:|---:|---:|---:|---:|---:|
-| **Tổng số bộ `Σn`** | **`1,876`** (`UB_eff=2,185`) | `1,876` | `1,872` | `1,787` | **`0` (`0` mất bộ, 100% giữ kỷ lục!)** | **`+89` (`69W/31T/0L`, BẤT BẠI!)** |
-| **1v1 `(N → Speed)`** | — | **`59W / 41L`** | **`77W / 23L`** | **`95W / 5L`** | Nhanh hơn **`59/100` file** | Thắng **`95%`** đối đầu |
-| **Tổng / TB `stop_t`** | **`1,919.0s` (`19.19s/f`)** | `2,224.1s` (`22.24s/f`) | `2,191.1s` (`21.91s/f`) | `2,925.6s` (`29.26s/f`) | **`-305.1s` (`-13.7%`!)** | **`-1,006.6s` (`-34.4%`!)** |
-| **Max `stop_t` (< 120s)** | **`78.72s`** (`set_000110`) | `101.58s` (`set_000310`) | `86.45s` (`set_000380`) | `110.0s+` | **`-22.86s`!** | Dư **`41.3s`** dưới trần 120s |
-| **Đuôi chờ `stop_t − best_t`** | **TB `10.83s` / TV `7.68s`** (`75/100 ≤ 10s`) | TB `14.20s` / TV `8.31s` (`58/100 ≤ 10s`) | TB `14.22s` / TV `11.09s` | TB `23.07s` | **`-3.37s/f` (`-23.7%` đuôi chết!)** | **`-12.24s/f` (`-53.1%`)** |
-| **Tổng / TB `best_t`** | `835.9s` (`8.36s/f`) | `804.4s` (`8.04s/f`) | `768.9s` (`7.69s/f`) | `618.6s` (`6.19s/f`) | `+31.6s` | Đạt `+89` bộ nhiều hơn |
-| **Hiệu suất TB / `ΣWA`** | **`81.775%` / `164.02M mm²`** | `81.775%` / `164.02M mm²` | `81.642%` / `165.22M mm²` | `78.044%` / `197.60M mm²` | `0.00 mm²` | **`+3.731 pp` / `-33.58M mm²`** |
+| Chỉ số | **`Thoai` V6.5 (110s)** | `Thoai` V5.4 (110s) | `Thoai` V4.2 (110s) | `Thoai` V3.0 (110s) | `bench_val_100` | **Δ (V6.5 − V5.4)** | **Δ (V6.5 − bench)** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Tổng số bộ `Σn`** | **`1,877`** (`UB_eff=2,185`) | `1,876` | `1,876` | `1,872` | `1,787` | **`+1` (`2W/97T/1L`, KỶ LỤC MỚI!)** | **`+90` (`70W/30T/0L`, BẤT BẠI!)** |
+| **1v1 `(N → Speed)`** | — | `15W / 85L` (`+1 N`) | `20W / 80L` (`+1 N`) | `31W / 69L` (`+5 N`) | **`88W / 12L`** | Đổi thêm ngân sách cho `+N` | Thắng **`88%`** đối đầu |
+| **Tổng / TB `best_t`** | **`769.76s` (`7.70s/f`)** | `835.94s` (`8.36s/f`) | `804.4s` (`8.04s/f`) | `768.9s` (`7.69s/f`) | `618.6s` (`6.19s/f`) | **`-66.18s` NHANH HƠN!** | Đạt `+90` bộ nhiều hơn |
+| **Tổng / TB `stop_t`** | `3,123.81s` (`31.24s/f`) | `1,918.99s` (`19.19s/f`) | `2,224.1s` (`22.24s/f`) | `2,191.1s` (`21.91s/f`) | `2,925.6s` (`29.26s/f`) | `+1,204.82s` (First-SEP + Wave-2) | `+198.2s` cho `+90` bộ |
+| **Max `stop_t` (< 120s)** | **`97.12s`** (`set_000310`) | `78.72s` (`set_000110`) | `101.58s` (`set_000310`) | `86.45s` (`set_000380`) | `110.0s+` | `+18.40s` (dư `22.9s` dưới 120s) | Không file nào chạm trần |
+| **Hiệu suất TB / `ΣWA`** | **`81.836%` / `163.47M mm²`** | `81.775%` / `164.02M mm²` | `81.775%` / `164.02M mm²` | `81.642%` / `165.22M mm²` | `78.044%` / `197.60M mm²` | **`+0.061 pp` / `-549.4k mm²`** | **`+3.792 pp` / `-34.13M mm²`** |
 
-### Đối Chiếu Chéo Bất Bại & Tổ Hợp `val_130` (`129` file khóa cứng)
-- **vs `research/bench_val_100.csv` (100 file):** **`95W / 5L` theo `(N → Speed)`**, **`69W / 31T / 0L` trên `N`** (`+89` bộ, `-1,006.6s` nhanh hơn!).
-- **vs `BENCHMARK-M5-110S-FULL100.csv` (12 file giao):** **`11W / 1L` theo `(N → Speed)`**, **`6W / 6T / 0L` trên `N`** (`195 vs 189`, `+6` bộ).
-- **vs `NIGHT-FULL100-110S.csv` (11 file giao):** **`2W / 9T / 0L` trên `N`** (`204 vs 202`, `+2` bộ).
-- **Tổng hợp `val_130` (`129` file unique = `val_100 ∪ val_30`):** **`Σn = 2,336` bộ**, **`81.184%` util**, `sum_stop_t = 2,423.44s` (`18.79s/f`, **`-345.45s` nhanh hơn V4.2**), `max_stop_t = 79.77s`, **`129 / 129 PASS`** (`0` vi phạm).
+### Đối Chiếu Chéo Bất Bại Trên `N` & Tổng Hợp Đa Bộ Đề
+- **vs `research/bench_val_100.csv` (100 file):** **`70W / 30T / 0L` trên `N`** (**`+90` bộ**, `1,877 vs 1,787`), **`88W / 12L` theo `(N → Speed)`**!
+- **vs `BENCHMARK-M5-110S-FULL100.csv` (12 file giao):** **`7W / 5T / 0L` trên `N`** (**`+7` bộ**, `196 vs 189`), **`12W / 0L` (100% toàn thắng!) theo `(N → Speed)`**!
+- **vs `NIGHT-FULL100-110S.csv` (11 file giao):** **`1W / 10T / 0L` trên `N`** (`203 vs 202`, `+1` bộ).
+- **Tổng hợp `val_130` (`129` file unique = `val_100 ∪ val_30`):** **`Σn = 2,339` bộ** (`+3` vs V5.4 `2,336`), **`81.315%` util**, `ΣWA = 216,929,909 mm²`, `sum_best_t = 1,046.98s`, `max_stop_t = 97.12s`, **`129 / 129 PASS`**.
+- **Tổng hợp `all_172` (`172` file unique = `val_100 ∪ val_30 ∪ rand_50`):** **`Σn = 3,191` bộ** (**`+11 N` ròng trên 3 bộ đề**: `+1` `val_100`, `+2` `val_30`, `+8` `rand_50`), **`81.596%` util**, **`180 / 180` lượt chạy + `38 / 38` OOD = `218 / 218` `CheckerF64` PASS**.
 
-## 2. Kiểm Chứng 100% Bảo Toàn 5 Bộ Phá Kỷ Lục (`V4.2 → V5.4`)
+## 2. Biến Động Số Bộ (`V5.4 → V6.5` trên `val_100`: `2W / 97T / 1L`, `+1 N`)
 
-| File phá kỷ lục | V4.2 `N` | V5.4 `N` | Trạng thái kỷ lục | `best_t` (V4.2 → V5.4) | `stop_t` (V4.2 → V5.4) | Δ `stop_t` |
+| File | Kết quả | V5.4 `N` | V6.5 `N` | Δ `N` | Util (`V5.4 → V6.5`) | `best_t` (`V5.4 → V6.5`) | `stop_t` (`V5.4 → V6.5`) | `min_gap` |
+|---|---|---:|---:|---:|---|---:|---:|---:|
+| `set_000660.json` | **WIN (+1 N)** | `12` | **`13`** | **`+1`** | `77.38% →` **`83.83%`** (`+6.45 pp`) | `6.50s → 34.60s` | `43.56s → 46.11s` | `1.0054 mm` |
+| `set_000880.json` | **WIN (+1 N & Faster)** | `26` | **`27`** | **`+1`** | `81.76% →` **`84.90%`** (`+3.14 pp`) | `5.34s → 13.93s` | `43.43s →` **`19.86s` (`-23.57s`)** | `1.0048 mm` |
+| `set_000980.json` | LOSS (-1 N) | `24` | `23` | `-1` | `83.72% → 80.23%` | `30.79s → 7.70s` | `34.47s → 87.74s` | `1.0050 mm` |
+
+## 3. Kiểm Chứng 100% Bảo Toàn 5 Bộ Phá Kỷ Lục (`V5.4 → V6.5`)
+
+| File phá kỷ lục | V5.4 `N` | V6.5 `N` | Trạng thái | `best_t` (`V5.4 → V6.5`) | `stop_t` (`V5.4 → V6.5`) | Δ `stop_t` |
 |---|---:|---:|---|---:|---:|---:|
-| `set_000000.json` (`89.22%` util) | `32` | **`32`** | ✅ **GIỮ NGUYÊN** | `47.02s →` **`8.12s`** (`5.8×`) | `62.77s →` **`17.77s`** | **`-45.01s`** |
-| `set_000600.json` (xóa 1L duy nhất) | `31` | **`31`** | ✅ **GIỮ NGUYÊN** | `29.17s →` **`10.87s`** (`2.7×`) | `35.96s →` **`17.46s`** | **`-18.50s`** |
-| `set_000640.json` (`85.77%` util) | `11` | **`11`** | ✅ **GIỮ NGUYÊN** | `18.43s →` **`10.19s`** (`1.8×`) | `24.23s →` **`15.78s`** | **`-8.45s`** |
-| `set_000870.json` (`84.43%` util) | `33` | **`33`** | ✅ **GIỮ NGUYÊN** | `66.48s → 69.74s` | `75.21s → 78.41s` | `+3.20s` |
-| `set_000050.json` (`84.93%` util) | `20` | **`20`** | ✅ **GIỮ NGUYÊN** | `23.11s → 70.97s` | `27.91s → 75.83s` | `+47.92s` |
+| `set_000000.json` (`89.22%` util) | `32` | **`32`** | ✅ **GIỮ & NHANH HƠN** | `8.12s →` **`7.44s`** | `17.77s →` **`16.32s`** | **`-1.45s`** |
+| `set_000600.json` (`83.56%` util) | `31` | **`31`** | ✅ **GIỮ & NHANH HƠN** | `10.87s →` **`10.46s`** | `17.46s →` **`16.90s`** | **`-0.56s`** |
+| `set_000640.json` (`85.77%` util) | `11` | **`11`** | ✅ **GIỮ NGUYÊN** | `10.19s → 15.12s` | `15.78s → 22.32s` | `+6.54s` |
+| `set_000870.json` (`84.43%` util) | `33` | **`33`** | ✅ **GIỮ & NHANH HƠN MẠNH** | `69.74s →` **`45.16s` (`-24.58s`)** | `78.41s →` **`61.05s`** | **`-17.36s`** |
+| `set_000050.json` (`84.93%` util) | `20` | **`20`** | ✅ **GIỮ & NHANH HƠN MẠNH** | `70.97s →` **`42.49s` (`-28.48s`)** | `75.83s →` **`54.41s`** | **`-21.42s`** |
 
-## 3. Phân Bố Cắt Sớm `BAIL-TRAJ` V5.4 & Top 10 File Cắt Ngọt Nhất
+## 4. Bằng Chứng Trace V6.5 (Cơ Chế Đóng Góp Thực Tế)
 
-- **Phân bố kích hoạt `BAIL` trên 100 file V5.4:** `Z2-FLAT` = **32**, `Z3-FLAT` = **25**, `Z1-FLAT` = **9**, `Z0-HOPELESS` = **8**, `Z3-HIGH-JAM` = **8**, `Z3-JAM` = **6**, `Z1-STALL` = **5**, `Z2-STALL` = **4**, `Z4-RAZOR` = **3**.
-- **`82 / 100` file** dừng dứt khoát nhờ phát hiện quỹ đạo phẳng / nghẽn cao (`Z0/Z1/Z2/Z3-FLAT` + `Z3-HIGH-JAM`), đẩy **`75 / 100` file** xuống đuôi chờ `≤ 10s`!
-
-| # | File | `N` | `stop_t` V4.2 | `stop_t` V5.4 | Tiết kiệm `Δstop_t` |
-|---:|---|---:|---:|---:|---:|
-| 1 | `set_000380.json` | `11` | `81.02s` | **`23.52s`** | **`-57.50s`** |
-| 2 | `set_000310.json` | `7` | `101.58s` | **`51.06s`** | **`-50.51s`** |
-| 3 | `set_000970.json` | `19` | `64.67s` | **`18.47s`** | **`-46.20s`** |
-| 4 | `set_000000.json` | **`32`** | `62.77s` | **`17.77s`** | **`-45.01s`** |
-| 5 | `set_000590.json` | `14` | `38.94s` | **`19.14s`** | **`-19.80s`** |
-| 6 | `set_000110.json` | `17` | `97.30s` | **`78.72s`** | **`-18.58s`** |
-| 7 | `set_000600.json` | **`31`** | `35.96s` | **`17.46s`** | **`-18.50s`** |
-| 8 | `set_000880.json` | `26` | `60.16s` | **`43.43s`** | **`-16.73s`** |
-| 9 | `set_000430.json` | `15` | `26.24s` | **`13.01s`** | **`-13.22s`** |
-| 10 | `set_000990.json` | `15` | `26.10s` | **`13.58s`** | **`-12.52s`** |
+- **`RAZOR-RALLY`:** `121` lần điều quân hội tụ trên `val_100` (giúp `set_000880` lên `27` nhanh hơn `-23.57s`, `set_000870` giảm `-24.58s` `best_t`, `set_000050` giảm `-28.48s` `best_t`).
+- **Stage-3 Compression & Angle Unfreeze:** `55` lần `S3 CMPR FEAS`, `12` lần `S3 UNFREEZE → Continuous3D`, `1` lần `S2 LNS-TAIL FEAS`.
+- **Conditional Wave-2 Restart (`rotate_solution_180`):** Bảo toàn **`26 / 26` (`100%`)** nghiệm tinh hoa `w1_best` qua phép xoay cứng 180° chống trôi f32 ULP (`0%` lật hình), và giữ **`0.0s`** chi phí Wave-2 trên toàn bộ các file đã bão hòa diện tích (`raw_util > 85.5%`).
+- **Baseline lưu trữ:** Bản ghi V5.4 gốc được lưu nguyên vẹn tại [reports/val100_thoai_v54_110s.csv](val100_thoai_v54_110s.csv); bảng 100 file V6.5 đầy đủ nằm tại [reports/val100_thoai_110s.csv](val100_thoai_110s.csv) và [reports/val100_thoai_110s.md](val100_thoai_110s.md).

@@ -11,7 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use jagua_rs::probs::spp::entities::SPSolution;
+use jagua_rs::collision_detection::hazards::BasicHazardEntity;
+use jagua_rs::collision_detection::hazards::filter::NoFilter;
+use jagua_rs::entities::PItemKey;
+use jagua_rs::geometry::DTransformation;
+use jagua_rs::geometry::geo_traits::TransformableFrom;
+use jagua_rs::probs::spp::entities::{SPInstance, SPPlacement, SPProblem, SPSolution};
 use rayon::prelude::*;
 
 use crate::checker::{CheckReport, CheckerConfig, verify_solution};
@@ -20,7 +25,8 @@ use crate::model::SolutionOutput;
 use crate::preprocess::{PreprocessedProblem, default_cde_config};
 use crate::solver::constructive::{
     BlfObjective, OrderStrategy, PieceOrientCache, RotationPolicy, VerticalBias, bind_cancel_flag,
-    construct_blf_layout, export_and_verify_case_a, find_initial_n0, repack_tail_blf,
+    construct_blf_layout, construct_blf_remaining, export_and_verify_case_a, find_initial_n0,
+    repack_tail_blf, rotated_bbox_fast, translation_bounds,
 };
 use crate::solver::gls::{GlobalLevelProgress, run_gls_team, trace_enabled};
 use crate::solver::multilevel::{
@@ -383,6 +389,302 @@ fn assign_teams(
         }
     }
     teams
+}
+
+/// Shape-agnostic guard deciding whether a failed Wave-1 search warrants a capped
+/// diversified Wave-2 basin restart: only fires when `n_try` has genuinely packable area
+/// (`raw_util <= 85.5%` and `eff_util <= 88.0%`) and ample remaining budget (`>= 35s`),
+/// guaranteeing 0.0s overhead on saturated (>85.5%) files and short-timeout runs.
+#[inline]
+pub fn should_trigger_wave2(raw_util: f64, eff_util: f64, remaining: Duration) -> bool {
+    raw_util.is_finite()
+        && eff_util.is_finite()
+        && raw_util <= 0.855
+        && eff_util <= 0.880
+        && remaining >= Duration::from_secs(35)
+}
+
+/// Rigid 180-degree rotation of a layout around `(orig_w/2, w_jagua/2)` (0% reflection):
+/// moves the previously frozen left bulk to the right tail so `repack_tail_blf` and GLS
+/// can attack the opposite end of the strip in a genuinely distinct basin.
+/// ULP-resilient: retries with `+0.20` mm wall clearance / tiny boundary clamp (`< 0.05` mm)
+/// and, if a micro inter-piece f32 ULP touch remains, `+0.50` mm strip + 20-step relaxation.
+pub fn rotate_solution_180(
+    pre: &PreprocessedProblem,
+    instance: &SPInstance,
+    sol: &SPSolution,
+    cache: &PieceOrientCache,
+) -> Option<(SPSolution, f32)> {
+    let orig_w = sol.strip_width();
+    let w_jagua = pre.w_jagua_case_a();
+    if !orig_w.is_finite() || orig_w <= 1.0 {
+        return None;
+    }
+    let mut src = SPProblem::new(instance.clone()).ok()?;
+    src.restore(sol);
+
+    let raw_items: Vec<(usize, f32, f32, f32)> = src
+        .layout()
+        .placed_items()
+        .values()
+        .map(|pi| {
+            let dt = pi.d_transf();
+            let (tx, ty) = dt.translation();
+            let new_th = (dt.rotation() + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU);
+            (pi.item().idx(), new_th, tx, ty)
+        })
+        .collect();
+
+    // Attempt 0: exact rigid 180-deg rotation at `orig_w`.
+    let mut dst = SPProblem::new(instance.clone()).ok()?;
+    dst.change_strip_width(orig_w).ok()?;
+    for &(tidx, new_th, tx, ty) in &raw_items {
+        dst.place_item(SPPlacement {
+            item_idx: tidx,
+            d_transf: DTransformation::new(new_th, (orig_w - tx, w_jagua - ty)),
+        });
+    }
+    if dst.layout().is_collision_free() {
+        return Some((dst.save(), orig_w));
+    }
+
+    // Retry A: +0.20 mm wall ULP clearance (`new_tx = orig_w + 0.10 - tx`) + tiny wall clamp (<0.05 mm).
+    let strip_w_a = orig_w + 0.20;
+    let mut dst_a = SPProblem::new(instance.clone()).ok()?;
+    dst_a.change_strip_width(strip_w_a).ok()?;
+    for &(tidx, new_th, tx, ty) in &raw_items {
+        let rb = rotated_bbox_fast(instance.item(tidx).shape_cd().as_ref(), new_th);
+        let mut rx = orig_w + 0.10 - tx;
+        let mut ry = w_jagua - ty;
+        let x_min = rx + rb.x_min;
+        let x_max = rx + rb.x_max;
+        if x_min < 1e-3 && x_min > -0.05 {
+            rx += 1e-3 - x_min;
+        } else if x_max > strip_w_a - 1e-3 && x_max < strip_w_a + 0.05 {
+            rx -= x_max - (strip_w_a - 1e-3);
+        }
+        let y_min = ry + rb.y_min;
+        let y_max = ry + rb.y_max;
+        if y_min < 1e-3 && y_min > -0.05 {
+            ry += 1e-3 - y_min;
+        } else if y_max > w_jagua - 1e-3 && y_max < w_jagua + 0.05 {
+            ry -= y_max - (w_jagua - 1e-3);
+        }
+        dst_a.place_item(SPPlacement {
+            item_idx: tidx,
+            d_transf: DTransformation::new(new_th, (rx, ry)),
+        });
+    }
+    if dst_a.layout().is_collision_free() {
+        return Some((dst_a.save(), strip_w_a));
+    }
+
+    // Retry B: exact-CDE micro-nudge repair on colliding items (handles flat-edge f32 ULP touches
+    // where inscribed poles have 0 overlap), ordered right-to-left into the +0.40 mm right slack.
+    let strip_w_b = orig_w + 0.50;
+    dst_a.change_strip_width(strip_w_b).ok()?;
+    let collect_colliding = |prob: &SPProblem| -> Vec<(PItemKey, f32)> {
+        let layout = prob.layout();
+        let cde = layout.cde();
+        let mut out = Vec::new();
+        for (hkey, haz) in cde.hazards_map() {
+            if let BasicHazardEntity::PlacedItem { pk, .. } = haz.entity() {
+                let pi = &layout.placed_items()[pk];
+                if cde.detect_poly_collision(pi.shape(), &hkey) {
+                    out.push((pk, pi.shape().bbox().x_max));
+                }
+            }
+        }
+        out
+    };
+
+    const OFFSETS: [f32; 7] = [0.0, 0.02, 0.08, 0.25, -0.02, -0.08, -0.25];
+    for pass in 0..2 {
+        let mut colliding = collect_colliding(&dst_a);
+        if colliding.is_empty() {
+            return Some((dst_a.save(), dst_a.strip_width()));
+        }
+        if pass == 0 {
+            colliding.sort_by(|a, b| b.1.total_cmp(&a.1));
+        } else {
+            colliding.sort_by(|a, b| a.1.total_cmp(&b.1));
+        }
+        for (pk, _) in colliding {
+            let Some(pi) = dst_a.layout().placed_items().get(pk) else {
+                continue;
+            };
+            let tidx = pi.item().idx();
+            let cur_dt = pi.d_transf();
+            let th = cur_dt.rotation();
+            let (ox, oy) = cur_dt.translation();
+            let base_shape = instance.item(tidx).shape_cd();
+            let rb = rotated_bbox_fast(base_shape.as_ref(), th);
+            let Some((tx_min, tx_max, ty_min, ty_max)) = translation_bounds(rb, strip_w_b, w_jagua)
+            else {
+                continue;
+            };
+            dst_a.remove_item(pk);
+            let mut scratch = base_shape.as_ref().clone();
+            let mut chosen = cur_dt;
+            let cde = dst_a.layout().cde();
+            'nudge: for &dx in &OFFSETS {
+                let nx = (ox + dx).clamp(tx_min, tx_max);
+                for &dy in &OFFSETS {
+                    let ny = (oy + dy).clamp(ty_min, ty_max);
+                    let cand_dt = DTransformation::new(th, (nx, ny));
+                    let tr = cand_dt.compose();
+                    if cde.detect_surrogate_collision(base_shape.surrogate(), &tr, &NoFilter) {
+                        continue;
+                    }
+                    scratch.transform_from(base_shape.as_ref(), &tr);
+                    if !cde.detect_poly_collision(&scratch, &NoFilter) {
+                        chosen = cand_dt;
+                        break 'nudge;
+                    }
+                }
+            }
+            dst_a.place_item(SPPlacement {
+                item_idx: tidx,
+                d_transf: chosen,
+            });
+        }
+        if dst_a.layout().is_collision_free() {
+            return Some((dst_a.save(), dst_a.strip_width()));
+        }
+    }
+
+    // Retry C: if <= 16 items still collide after micro-nudges, repack just those via exact CDE BLF.
+    let rem_colliding = collect_colliding(&dst_a);
+    if !rem_colliding.is_empty() && rem_colliding.len() <= 16 {
+        for (pk, _) in rem_colliding {
+            dst_a.remove_item(pk);
+        }
+        if dst_a.layout().is_collision_free()
+            && dst_a.change_strip_width(orig_w + 2.0).is_ok()
+            && let Ok(Some((rep_sol, rep_w))) = construct_blf_remaining(
+                pre,
+                &mut dst_a,
+                cache,
+                OrderStrategy::AreaDesc,
+                VerticalBias::BottomLeft,
+                BlfObjective::MinXMax,
+                Some(Instant::now() + Duration::from_millis(80)),
+            )
+            && dst_a.item_demand_qtys().iter().all(|&q| q == 0)
+            && dst_a.layout().is_collision_free()
+            && rep_w <= orig_w + 2.5
+        {
+            return Some((rep_sol, rep_w));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gls_wave(
+    pre: &PreprocessedProblem,
+    shared_inst: &SPInstance,
+    teams: &[TeamSpec],
+    team_inits: Vec<SPSolution>,
+    step90_cache: &PieceOrientCache,
+    axis4_cache: &PieceOrientCache,
+    axis8_cache: Option<&PieceOrientCache>,
+    base_seed: u64,
+    enable_relax: bool,
+    wave_deadline: Instant,
+    progress: &GlobalLevelProgress,
+    n_try: usize,
+) -> Option<(SolutionOutput, CheckReport)> {
+    let solved_flag = Arc::new(AtomicBool::new(false));
+    let winner: Mutex<Option<(SolutionOutput, CheckReport)>> = Mutex::new(None);
+    let team_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|scope| {
+        for (tid, (spec, init_sol)) in teams.iter().zip(team_inits.into_iter()).enumerate() {
+            let solved_flag = &solved_flag;
+            let winner = &winner;
+            let team_errors = &team_errors;
+            let allow_elite_follow =
+                (tid + 1 == teams.len()) && teams.len() >= 5 && spec.team_threads == 1;
+            let allow_razor_rally = (tid == 1 && spec.team_threads >= 2)
+                || ((tid >= teams.len() / 2) && teams.len() >= 4 && spec.team_threads == 1);
+
+            scope.spawn(move || {
+                let _cancel_guard = bind_cancel_flag(Some(Arc::clone(solved_flag)));
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> Result<()> {
+                        if solved_flag.load(Ordering::Acquire) || Instant::now() >= wave_deadline {
+                            return Ok(());
+                        }
+                        let run_policy = spec.policy;
+                        let run_cache = match run_policy {
+                            RotationPolicy::Step90 => step90_cache,
+                            RotationPolicy::Axis4 => axis4_cache,
+                            RotationPolicy::Axis8 | RotationPolicy::Continuous3D => {
+                                axis8_cache.unwrap_or(step90_cache)
+                            }
+                        };
+                        let team_seed = base_seed
+                            .wrapping_add((n_try as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            ^ ((tid as u64)
+                                .wrapping_add(1)
+                                .wrapping_mul(0xBF58_476D_1CE4_E5B9));
+
+                        if let Some((out, rep)) = run_gls_team(
+                            pre,
+                            shared_inst,
+                            init_sol,
+                            run_cache,
+                            run_policy,
+                            spec.team_threads,
+                            tid,
+                            team_seed,
+                            enable_relax,
+                            allow_elite_follow,
+                            allow_razor_rally,
+                            wave_deadline,
+                            solved_flag.as_ref(),
+                            progress,
+                            n_try,
+                        )? {
+                            let mut guard = winner.lock().unwrap_or_else(|p| p.into_inner());
+                            if guard.is_none() {
+                                *guard = Some((out, rep));
+                            }
+                            solved_flag.store(true, Ordering::Release);
+                        }
+                        Ok(())
+                    },
+                ));
+
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        team_errors
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(e.to_string());
+                    }
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unknown panic");
+                        team_errors
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(format!("panic: {msg}"));
+                    }
+                }
+            });
+        }
+    });
+
+    for msg in team_errors.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        eprintln!("WARNING: team failed at n={n_try}: {msg}");
+    }
+    winner.into_inner().unwrap_or_else(|p| p.into_inner())
 }
 
 fn solution_max_x(pre: &PreprocessedProblem, sol: &SolutionOutput) -> f32 {
@@ -1198,114 +1500,30 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
                 team_inits.push(sol);
             }
 
-            let solved_flag = Arc::new(AtomicBool::new(false));
             let progress = GlobalLevelProgress::new(
                 l_target,
                 star_w,
                 level_budget_ms,
                 cfg.enable_early_bailout,
+            )
+            .with_total_pieces(total_pieces);
+
+            let wave1_winner = run_gls_wave(
+                pre,
+                &shared_inst,
+                &teams,
+                team_inits,
+                &init.step90_cache,
+                &init.axis4_cache,
+                effective_axis8_cache,
+                cfg.seed,
+                cfg.enable_relax,
+                level_deadline,
+                &progress,
+                n_try,
             );
-            let winner: Mutex<Option<(SolutionOutput, CheckReport)>> = Mutex::new(None);
-            let team_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-            std::thread::scope(|scope| {
-                for (tid, (spec, init_sol)) in teams.iter().zip(team_inits.into_iter()).enumerate() {
-                    let shared_inst = &shared_inst;
-                    let solved_flag = &solved_flag;
-                    let progress = &progress;
-                    let winner = &winner;
-                    let team_errors = &team_errors;
-                    let step90_cache = &init.step90_cache;
-                    let axis4_cache = &init.axis4_cache;
-                    let axis8_cache = effective_axis8_cache;
-                    let allow_elite_follow =
-                        (tid + 1 == teams.len()) && teams.len() >= 5 && spec.team_threads == 1;
-                    let allow_razor_rally = (tid == 1 && spec.team_threads >= 2)
-                        || ((tid >= teams.len() / 2) && teams.len() >= 4 && spec.team_threads == 1);
-
-                    scope.spawn(move || {
-                        let _cancel_guard = bind_cancel_flag(Some(Arc::clone(solved_flag)));
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                            || -> Result<()> {
-                                if solved_flag.load(Ordering::Acquire)
-                                    || Instant::now() >= level_deadline
-                                {
-                                    return Ok(());
-                                }
-                                let run_policy = spec.policy;
-                                let run_cache = match run_policy {
-                                    RotationPolicy::Step90 => step90_cache,
-                                    RotationPolicy::Axis4 => axis4_cache,
-                                    RotationPolicy::Axis8 | RotationPolicy::Continuous3D => {
-                                        axis8_cache.unwrap_or(step90_cache)
-                                    }
-                                };
-                                let team_seed = cfg
-                                    .seed
-                                    .wrapping_add((n_try as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                                    ^ ((tid as u64)
-                                        .wrapping_add(1)
-                                        .wrapping_mul(0xBF58_476D_1CE4_E5B9));
-
-                                if let Some((out, rep)) = run_gls_team(
-                                    pre,
-                                    shared_inst,
-                                    init_sol,
-                                    run_cache,
-                                    run_policy,
-                                    spec.team_threads,
-                                    tid,
-                                    team_seed,
-                                    cfg.enable_relax,
-                                    allow_elite_follow,
-                                    allow_razor_rally,
-                                    level_deadline,
-                                    solved_flag.as_ref(),
-                                    progress,
-                                    n_try,
-                                )? {
-                                    let mut guard =
-                                        winner.lock().unwrap_or_else(|p| p.into_inner());
-                                    if guard.is_none() {
-                                        *guard = Some((out, rep));
-                                    }
-                                    solved_flag.store(true, Ordering::Release);
-                                }
-                                Ok(())
-                            },
-                        ));
-
-                        match res {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                team_errors
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .push(e.to_string());
-                            }
-                            Err(payload) => {
-                                let msg = payload
-                                    .downcast_ref::<&str>()
-                                    .copied()
-                                    .or_else(|| {
-                                        payload.downcast_ref::<String>().map(String::as_str)
-                                    })
-                                    .unwrap_or("unknown panic");
-                                team_errors
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .push(format!("panic: {msg}"));
-                            }
-                        }
-                    });
-                }
-            });
-
-            for msg in team_errors.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                eprintln!("WARNING: team failed at n={n_try}: {msg}");
-            }
-
-            if let Some((out, rep)) = winner.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            if let Some((out, rep)) = wave1_winner {
                 best_n = n_try;
                 best_solution = out;
                 best_report = rep;
@@ -1315,7 +1533,352 @@ pub fn solve(pre: &PreprocessedProblem, cfg: &SolverConfig) -> Result<SolveResul
             } else if is_jump {
                 fail_ub = n_try;
             } else {
-                break;
+                // Upgrade #3: Conditional Wave-2 Diversified Basin Restart.
+                // Fires ONLY on genuinely packable area (`raw_util <= 85.5% && eff_util <= 88.0%`)
+                // with >= 35s remaining -> 0.0s overhead on saturated files.
+                let rem_w2 = search_deadline.saturating_duration_since(Instant::now());
+                let raw_util_try = pre.util_raw(n_try);
+                let eff_util_try = pre.util_eff(n_try);
+                if !should_trigger_wave2(raw_util_try, eff_util_try, rem_w2) {
+                    break;
+                }
+
+                let w2_start = Instant::now();
+                let wave2_cap = Duration::from_secs(24).min(rem_w2.mul_f64(0.55));
+                let wave2_deadline = (w2_start + wave2_cap).min(search_deadline);
+                let wave2_seed = cfg.seed
+                    ^ 0x5741_5645_325F_5345
+                    ^ ((n_try as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+                let w2_ws_max_ms: u64 = if total_pieces > 800 {
+                    5_000
+                } else if total_pieces > 450 {
+                    3_800
+                } else {
+                    2_800
+                };
+                let w2_ws_budget = Duration::from_millis(w2_ws_max_ms).min(wave2_cap.mul_f64(0.22));
+                let w2_ws_deadline = (Instant::now() + w2_ws_budget).min(wave2_deadline);
+
+                #[derive(Clone, Copy)]
+                enum W2Task {
+                    ClusterMode(usize),
+                    PeriodicTile(usize),
+                    PureBlf(usize),
+                }
+                let mut w2_tasks: Vec<W2Task> = Vec::with_capacity(14);
+                if !cluster_pool.is_empty() {
+                    for m in [6usize, 7, 8, 9] {
+                        w2_tasks.push(W2Task::ClusterMode(m));
+                    }
+                }
+                for tile_idx in 0..tile_pool.len().min(2) {
+                    w2_tasks.push(W2Task::PeriodicTile(tile_idx));
+                }
+                for b_idx in 0..6usize {
+                    w2_tasks.push(W2Task::PureBlf(b_idx));
+                }
+
+                let w2_ws_solved = Arc::new(AtomicBool::new(false));
+                let w2_ws_promo: Mutex<Option<(SolutionOutput, CheckReport)>> = Mutex::new(None);
+                let w2_outputs: Vec<Option<(SPSolution, f32)>> = shared_ws_pool.install(|| {
+                    w2_tasks
+                        .par_iter()
+                        .map(|&task| {
+                            let _guard = bind_cancel_flag(Some(Arc::clone(&w2_ws_solved)));
+                            if w2_ws_solved.load(Ordering::Acquire)
+                                || Instant::now() >= w2_ws_deadline
+                            {
+                                return None;
+                            }
+                            let got = match task {
+                                W2Task::ClusterMode(m) => {
+                                    let sc = if m == 7 || m == 9 {
+                                        &init.axis4_cache
+                                    } else {
+                                        raw_singleton_cache
+                                    };
+                                    construct_cluster_blf(
+                                        pre,
+                                        &init.base_items,
+                                        &cluster_pool,
+                                        sc,
+                                        n_try,
+                                        None,
+                                        m,
+                                        Some(w2_ws_deadline),
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .map(|(s, w, _)| (s, w))
+                                }
+                                W2Task::PeriodicTile(tidx) => {
+                                    let tile = &tile_pool[tidx];
+                                    let t_cache = match tile.policy {
+                                        RotationPolicy::Step90 => &init.step90_cache,
+                                        RotationPolicy::Axis4 => &init.axis4_cache,
+                                        RotationPolicy::Axis8 | RotationPolicy::Continuous3D => {
+                                            raw_singleton_cache
+                                        }
+                                    };
+                                    build_warm_start_from_tile(
+                                        pre,
+                                        &shared_inst,
+                                        tile,
+                                        n_try,
+                                        t_cache,
+                                        tile.policy,
+                                        OrderStrategy::ConcaveFirst,
+                                        VerticalBias::TopLeft,
+                                        Some(w2_ws_deadline),
+                                    )
+                                    .ok()
+                                    .flatten()
+                                }
+                                W2Task::PureBlf(idx) => {
+                                    let (b_cache, ord, bias, obj) = match idx {
+                                        0 => (
+                                            &init.axis4_cache,
+                                            OrderStrategy::ConcaveFirst,
+                                            VerticalBias::TopLeft,
+                                            BlfObjective::MinXMin,
+                                        ),
+                                        1 => (
+                                            &init.axis4_cache,
+                                            OrderStrategy::DiameterDesc,
+                                            VerticalBias::BottomLeft,
+                                            BlfObjective::MinXMin,
+                                        ),
+                                        2 => (
+                                            raw_singleton_cache,
+                                            OrderStrategy::PerimeterDesc,
+                                            VerticalBias::TopLeft,
+                                            BlfObjective::MinXMax,
+                                        ),
+                                        3 => (
+                                            &init.step90_cache,
+                                            OrderStrategy::Jittered(wave2_seed ^ 1),
+                                            VerticalBias::TopLeft,
+                                            BlfObjective::MinXMin,
+                                        ),
+                                        4 => (
+                                            &init.axis4_cache,
+                                            OrderStrategy::Jittered(wave2_seed ^ 2),
+                                            VerticalBias::Alternating,
+                                            BlfObjective::MinXMax,
+                                        ),
+                                        _ => (
+                                            raw_singleton_cache,
+                                            OrderStrategy::Jittered(wave2_seed ^ 3),
+                                            VerticalBias::BottomLeft,
+                                            BlfObjective::MinXMin,
+                                        ),
+                                    };
+                                    construct_blf_layout(
+                                        pre,
+                                        &shared_inst,
+                                        b_cache,
+                                        ord,
+                                        bias,
+                                        obj,
+                                        None,
+                                        Some(w2_ws_deadline),
+                                    )
+                                    .ok()
+                                    .flatten()
+                                }
+                            };
+                            if let Some((ref sol, w)) = got
+                                && w <= l_target
+                                && let Ok(Some((out, rep))) =
+                                    export_and_verify_case_a(pre, sol, n_try)
+                            {
+                                let mut g =
+                                    w2_ws_promo.lock().unwrap_or_else(|p| p.into_inner());
+                                if g.is_none() {
+                                    *g = Some((out, rep));
+                                }
+                                w2_ws_solved.store(true, Ordering::Release);
+                            }
+                            got
+                        })
+                        .collect()
+                });
+
+                if let Some((out, rep)) =
+                    w2_ws_promo.into_inner().unwrap_or_else(|p| p.into_inner())
+                {
+                    if trace_enabled() {
+                        eprintln!("[WAVE-2] WS-PROMO n={n_try}");
+                    }
+                    best_n = n_try;
+                    best_solution = out;
+                    best_report = rep;
+                    last_solved_w = solution_max_x(pre, &best_solution);
+                    history.push((best_n, start.elapsed().as_secs_f64()));
+                    flush_checkpoint(cfg, &best_solution);
+                    continue;
+                }
+
+                let mut w2_pool: Vec<(SPSolution, f32)> =
+                    w2_outputs.into_iter().flatten().collect();
+                let w1_best_w = progress.best_w();
+                if let Some((bw1, bsol1)) = progress.global_best_solution() {
+                    if let Some((rot_sol, rot_w)) = rotate_solution_180(
+                        pre,
+                        &shared_inst,
+                        &bsol1,
+                        effective_axis8_cache.unwrap_or(&init.step90_cache),
+                    ) {
+                        w2_pool.push((rot_sol, rot_w));
+                    } else if !w2_pool.iter().any(|(_, w)| *w <= bw1 + 15.0) {
+                        w2_pool.push((bsol1, bw1));
+                    }
+                }
+
+                w2_pool.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let mut w2_dedup: Vec<(SPSolution, f32)> = Vec::with_capacity(w2_pool.len());
+                for item in w2_pool {
+                    if !w2_dedup.iter().any(|e| (e.1 - item.1).abs() < 1.5) {
+                        w2_dedup.push(item);
+                    }
+                }
+                w2_pool = w2_dedup;
+
+                // Fast tail-repack on top-2 distinct Wave-2 candidates (attacks both rotated W1 left-end & fresh Mode 6..9 tail).
+                let mut w2_repack_promo: Option<(SolutionOutput, CheckReport)> = None;
+                for (csol, cw) in w2_pool.iter_mut().take(2) {
+                    if *cw > l_target
+                        && *cw <= l_target * 1.13
+                        && Instant::now() < wave2_deadline
+                        && let Ok(Some((rp_sol, rp_w))) = shared_ws_pool.install(|| {
+                            repack_tail_blf(
+                                pre,
+                                &init.base_items,
+                                csol,
+                                n_try,
+                                raw_singleton_cache,
+                                Some(wave2_deadline),
+                            )
+                        })
+                    {
+                        *csol = rp_sol;
+                        *cw = rp_w;
+                        if *cw <= l_target
+                            && let Some(ver) = export_and_verify_case_a(pre, csol, n_try)?
+                        {
+                            w2_repack_promo = Some(ver);
+                            break;
+                        }
+                    }
+                }
+                if let Some((out, rep)) = w2_repack_promo {
+                    if trace_enabled() {
+                        eprintln!("[WAVE-2] REPACK-PROMO n={n_try}");
+                    }
+                    best_n = n_try;
+                    best_solution = out;
+                    best_report = rep;
+                    last_solved_w = solution_max_x(pre, &best_solution);
+                    history.push((best_n, start.elapsed().as_secs_f64()));
+                    flush_checkpoint(cfg, &best_solution);
+                    continue;
+                }
+
+                w2_pool.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let Some(&(_, w2_star_w)) = w2_pool.first() else {
+                    break;
+                };
+                let eff_wave2_cap = if w2_star_w <= l_target + 55.0 {
+                    Duration::from_secs(30).min(rem_w2.mul_f64(0.55))
+                } else {
+                    wave2_cap
+                };
+                let wave2_deadline = (w2_start + eff_wave2_cap).min(search_deadline);
+                if Instant::now() >= wave2_deadline {
+                    break;
+                }
+
+                if trace_enabled() {
+                    eprintln!(
+                        "[WAVE-2] n={n_try} raw_util={:.2}% eff_util={:.2}% w1_best={w1_best_w:.1} w2_star={w2_star_w:.1} pool={:?} cap={:.1}s",
+                        raw_util_try * 100.0,
+                        eff_util_try * 100.0,
+                        w2_pool.iter().take(4).map(|x| x.1.round() as i32).collect::<Vec<_>>(),
+                        eff_wave2_cap.as_secs_f64(),
+                    );
+                }
+
+                // Assign distinct Wave-2 basins across teams: sharpest basin gets primary Step90 + Continuous3D,
+                // remaining teams spread round-robin over all viable Wave-2 basins (within +9.5%, min 4 if <= +12%).
+                let mut w2_viable_len = w2_pool
+                    .iter()
+                    .take_while(|(_, w)| *w <= w2_star_w * 1.095)
+                    .count()
+                    .max(1);
+                if w2_viable_len < 4 {
+                    let loose_len = w2_pool
+                        .iter()
+                        .take(4)
+                        .take_while(|(_, w)| *w <= w2_star_w * 1.12)
+                        .count()
+                        .max(1);
+                    w2_viable_len = w2_viable_len.max(loose_len);
+                }
+
+                let mut w2_team_inits: Vec<SPSolution> = Vec::with_capacity(teams.len());
+                let mut div_idx = usize::from(w2_viable_len > 1);
+                for tid in 0..teams.len() {
+                    let pick_i = if Some(tid) == primary_step90_tid
+                        || Some(tid) == primary_cont_tid
+                    {
+                        0
+                    } else {
+                        let i = div_idx % w2_viable_len;
+                        div_idx += 1;
+                        i
+                    };
+                    w2_team_inits.push(w2_pool[pick_i].0.clone());
+                }
+
+                let w2_budget_ms = wave2_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                let w2_progress = GlobalLevelProgress::new(
+                    l_target,
+                    w2_star_w,
+                    w2_budget_ms,
+                    cfg.enable_early_bailout,
+                )
+                .with_total_pieces(total_pieces);
+
+                let wave2_winner = run_gls_wave(
+                    pre,
+                    &shared_inst,
+                    &teams,
+                    w2_team_inits,
+                    &init.step90_cache,
+                    &init.axis4_cache,
+                    effective_axis8_cache,
+                    wave2_seed,
+                    cfg.enable_relax,
+                    wave2_deadline,
+                    &w2_progress,
+                    n_try,
+                );
+
+                if let Some((out, rep)) = wave2_winner {
+                    if trace_enabled() {
+                        eprintln!("[WAVE-2] SOLVED n={n_try}");
+                    }
+                    best_n = n_try;
+                    best_solution = out;
+                    best_report = rep;
+                    last_solved_w = solution_max_x(pre, &best_solution);
+                    history.push((best_n, start.elapsed().as_secs_f64()));
+                    flush_checkpoint(cfg, &best_solution);
+                } else {
+                    break;
+                }
             }
         }
     }

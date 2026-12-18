@@ -291,7 +291,7 @@ pub fn relax_problem_in_place(
             }
 
             let eps2 = eps * eps;
-            let w_ij = weights.pair_w[i * n + j];
+            let w_ij = weights.pair_weight(i, j);
             let shape_scale = (ti.ch_sqrt * tj.ch_sqrt).sqrt();
 
             let (txi, tyi) = (items[i].tx, items[i].ty);
