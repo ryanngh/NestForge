@@ -1,13 +1,15 @@
 //! Step 1: Fast Constructive Placer (2-tier CDE BLF + warm-start + multi-order + binary search).
 
+use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use jagua_rs::collision_detection::CDEngine;
 use jagua_rs::collision_detection::hazards::filter::NoFilter;
-use jagua_rs::entities::Item;
+use jagua_rs::entities::{Item, PItemKey};
 use jagua_rs::geometry::DTransformation;
 use jagua_rs::geometry::geo_traits::TransformableFrom;
 use jagua_rs::geometry::primitives::{Point, Rect, SPolygon};
@@ -19,6 +21,37 @@ use crate::export::{build_solution_output, extract_poses_from_jagua_solution};
 use crate::model::{PieceShape, SolutionOutput};
 use crate::preprocess::{PreprocessedProblem, default_cde_config};
 use crate::solver::rng::FastRng;
+
+thread_local! {
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+pub fn set_cancel_flag(flag: Option<Arc<AtomicBool>>) {
+    CANCEL.with(|c| *c.borrow_mut() = flag);
+}
+
+pub struct CancelGuard;
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        set_cancel_flag(None);
+    }
+}
+
+pub fn bind_cancel_flag(flag: Option<Arc<AtomicBool>>) -> CancelGuard {
+    set_cancel_flag(flag);
+    CancelGuard
+}
+
+#[inline]
+pub fn cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
+}
+
+#[inline]
+pub fn should_abort(deadline: Option<Instant>) -> bool {
+    cancelled() || deadline.is_some_and(|d| Instant::now() >= d)
+}
 
 pub const EPS_IN: f32 = 2e-3;
 const TWO_PI: f32 = 2.0 * PI;
@@ -169,6 +202,40 @@ impl PieceOrientCache {
             }
         }
         best_th
+    }
+
+    /// Clones this orientation cache and injects extra candidate angles per piece type
+    /// (e.g., optimal oblique interlocking angles discovered by pairwise tiling search).
+    pub fn with_extra_angles(
+        &self,
+        pre: &PreprocessedProblem,
+        instance: &SPInstance,
+        extra_by_type: &[Vec<f32>],
+    ) -> Self {
+        let w_jagua = pre.w_jagua_case_a();
+        let mut out = self.clone();
+        for (t, extras) in extra_by_type.iter().enumerate() {
+            if t >= out.angles_by_type.len() || out.is_circle[t] || extras.is_empty() {
+                continue;
+            }
+            let shape_cd = instance.item(t).shape_cd();
+            let list = &mut out.angles_by_type[t];
+            for &raw_th in extras {
+                let th = raw_th.rem_euclid(TWO_PI);
+                let dup = list.iter().any(|ra| {
+                    let d = (ra.theta - th).abs();
+                    d.min(TWO_PI - d) < 0.03
+                });
+                if dup {
+                    continue;
+                }
+                let rot_bbox = rotated_bbox_fast(shape_cd, th);
+                if rot_bbox.height() + 2.0 * EPS_IN <= w_jagua {
+                    list.push(RotatedAngle { theta: th, rot_bbox });
+                }
+            }
+        }
+        out
     }
 }
 
@@ -438,6 +505,7 @@ pub fn construct_blf_layout(
     v_bias: VerticalBias,
     obj: BlfObjective,
     max_allowed_width: Option<f32>,
+    deadline: Option<Instant>,
 ) -> Result<Option<(SPSolution, f32)>> {
     let l_target = pre.l_target_case_a();
     let l_cap = match max_allowed_width {
@@ -455,6 +523,7 @@ pub fn construct_blf_layout(
         v_bias,
         obj,
         max_allowed_width,
+        deadline,
     )
 }
 
@@ -466,8 +535,9 @@ pub fn construct_blf_remaining(
     order: OrderStrategy,
     v_bias: VerticalBias,
     obj: BlfObjective,
+    deadline: Option<Instant>,
 ) -> Result<Option<(SPSolution, f32)>> {
-    construct_blf_remaining_inner(pre, prob, cache, order, v_bias, obj, None)
+    construct_blf_remaining_inner(pre, prob, cache, order, v_bias, obj, None, deadline)
 }
 
 fn construct_blf_remaining_inner(
@@ -478,6 +548,7 @@ fn construct_blf_remaining_inner(
     v_bias: VerticalBias,
     obj: BlfObjective,
     max_allowed_width: Option<f32>,
+    deadline: Option<Instant>,
 ) -> Result<Option<(SPSolution, f32)>> {
     let n_types = pre.pieces.len();
     for idx in 0..n_types {
@@ -500,6 +571,9 @@ fn construct_blf_remaining_inner(
         .map(|angs| vec![0usize; angs.len()])
         .collect();
 
+    let is_backfill = prob.n_placed_items() > 0;
+    let min_dx = if is_backfill { 6.0 } else { 15.0 };
+    let min_dy = if is_backfill { 5.0 } else { 12.0 };
     let mut y_grids_down: Vec<Vec<Vec<f32>>> = Vec::with_capacity(n_types);
     let mut y_grids_up: Vec<Vec<Vec<f32>>> = Vec::with_capacity(n_types);
     let mut step_sizes: Vec<Vec<(f32, f32)>> = Vec::with_capacity(n_types);
@@ -508,8 +582,8 @@ fn construct_blf_remaining_inner(
         let mut g_up = Vec::with_capacity(angs.len());
         let mut steps = Vec::with_capacity(angs.len());
         for ra in angs {
-            let dx = (ra.rot_bbox.width() * 0.25).clamp(15.0, 60.0);
-            let dy = (ra.rot_bbox.height() * 0.25).clamp(12.0, 45.0);
+            let dx = (ra.rot_bbox.width() * 0.25).clamp(min_dx, 60.0);
+            let dy = (ra.rot_bbox.height() * 0.25).clamp(min_dy, 45.0);
             let ty_min = -ra.rot_bbox.y_min + EPS_IN;
             let ty_max = w_jagua - ra.rot_bbox.y_max - EPS_IN;
             g_down.push(build_y_grid(ty_min, ty_max, dy, false));
@@ -533,6 +607,9 @@ fn construct_blf_remaining_inner(
         let angs = &cache.angles_by_type[type_idx];
 
         for copy_i in 0..qty {
+            if should_abort(deadline) {
+                return Ok(None);
+            }
             let top_down = match v_bias {
                 VerticalBias::BottomLeft => false,
                 VerticalBias::TopLeft => true,
@@ -544,6 +621,9 @@ fn construct_blf_remaining_inner(
             for attempt in 0..3 {
                 let cde = prob.layout().cde();
                 for (angle_idx, ra) in angs.iter().enumerate() {
+                    if should_abort(deadline) {
+                        return Ok(None);
+                    }
                     let Some(bounds) = translation_bounds(ra.rot_bbox, l_cap, w_jagua) else {
                         continue;
                     };
@@ -571,6 +651,9 @@ fn construct_blf_remaining_inner(
                     let mut all_hits: Vec<f32> = Vec::new();
 
                     loop {
+                        if col.is_multiple_of(8) && should_abort(deadline) {
+                            return Ok(None);
+                        }
                         let tx_col = tx_min + (col as f32) * dx;
                         if tx_col > tx_upper {
                             break;
@@ -751,6 +834,7 @@ pub fn find_initial_n0(
             VerticalBias::BottomLeft,
             BlfObjective::MinXMax,
             Some(l_target),
+            Some(deadline),
         )? && w <= l_target
             && let Some((out, rep)) = export_and_verify_case_a(pre, &sol, mid)?
         {
@@ -791,7 +875,7 @@ pub fn find_initial_n0(
                 .par_iter()
                 .map(|&(use_axis4, ord, bias, obj)| {
                     let cache = if use_axis4 { &axis4_cache } else { &step90_cache };
-                    construct_blf_layout(pre, &inst, cache, ord, bias, obj, None)
+                    construct_blf_layout(pre, &inst, cache, ord, bias, obj, None, Some(deadline))
                 })
                 .collect()
         });
@@ -801,21 +885,27 @@ pub fn find_initial_n0(
         let mut shortest_any: Option<(SPSolution, f32)> = None;
         for (idx, res) in results.into_iter().enumerate() {
             let is_axis4 = probe_configs[idx].0;
-            if let Some((sol, w)) = res? {
-                if w <= l_target
-                    && let Some((out, rep)) = export_and_verify_case_a(pre, &sol, n_probe)?
-                {
-                    best_n = n_probe;
-                    best_solution = out;
-                    best_report = rep;
-                    promoted = true;
-                    break;
+            match res {
+                Ok(Some((sol, w))) => {
+                    if w <= l_target
+                        && let Some((out, rep)) = export_and_verify_case_a(pre, &sol, n_probe)?
+                    {
+                        best_n = n_probe;
+                        best_solution = out;
+                        best_report = rep;
+                        promoted = true;
+                        break;
+                    }
+                    if !is_axis4 && shortest_step90.as_ref().is_none_or(|(_, sw)| w < *sw) {
+                        shortest_step90 = Some((sol.clone(), w));
+                    }
+                    if shortest_any.as_ref().is_none_or(|(_, sw)| w < *sw) {
+                        shortest_any = Some((sol, w));
+                    }
                 }
-                if !is_axis4 && shortest_step90.as_ref().is_none_or(|(_, sw)| w < *sw) {
-                    shortest_step90 = Some((sol.clone(), w));
-                }
-                if shortest_any.as_ref().is_none_or(|(_, sw)| w < *sw) {
-                    shortest_any = Some((sol, w));
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("WARNING: constructive probe {idx} failed at n={n_probe}: {e}");
                 }
             }
         }
@@ -837,4 +927,239 @@ pub fn find_initial_n0(
         step90_cache,
         axis4_cache,
     })
+}
+
+/// Tail-End Local Repack: keeps tightly packed left bulk (`bbox.x_max <= 0.70 * orig_w`) fixed
+/// and repacks only the rightmost ~30% tail items in parallel across 6 diverse BLF strategies
+/// within a strict 280 ms cap. Zero risk: returns `Some` only when width strictly improves.
+pub fn repack_tail_blf(
+    pre: &PreprocessedProblem,
+    base_items: &[Arc<Item>],
+    sol: &SPSolution,
+    n_sets: usize,
+    cache: &PieceOrientCache,
+    deadline: Option<Instant>,
+) -> Result<Option<(SPSolution, f32)>> {
+    let orig_w = sol.strip_width();
+    let l_target = pre.l_target_case_a();
+    if !orig_w.is_finite() || orig_w <= l_target || orig_w > l_target * 1.13 {
+        return Ok(None);
+    }
+    if should_abort(deadline) {
+        return Ok(None);
+    }
+
+    let cde_cfg = default_cde_config();
+    let inst =
+        pre.build_jagua_instance_from_items(base_items, n_sets, (orig_w * 1.05).max(l_target + 50.0), cde_cfg)?;
+    let x_keep = 0.70 * orig_w;
+
+    let mut probe = SPProblem::new(inst.clone())?;
+    probe.restore(sol);
+    let tail_count = probe
+        .layout()
+        .placed_items()
+        .values()
+        .filter(|pi| pi.shape().bbox().x_max > x_keep)
+        .count();
+    if !(4..=160).contains(&tail_count) {
+        return Ok(None);
+    }
+
+    let cap_deadline = Instant::now() + Duration::from_millis(280);
+    let repack_deadline = match deadline {
+        Some(d) => d.min(cap_deadline),
+        None => cap_deadline,
+    };
+
+    let combos = [
+        (OrderStrategy::ConvexHullAreaDesc, VerticalBias::BottomLeft, BlfObjective::MinXMax),
+        (OrderStrategy::AreaDesc, VerticalBias::TopLeft, BlfObjective::MinXMax),
+        (OrderStrategy::DiameterDesc, VerticalBias::Alternating, BlfObjective::MinXMax),
+        (OrderStrategy::ConcaveFirst, VerticalBias::BottomLeft, BlfObjective::MinXMin),
+        (OrderStrategy::PerimeterDesc, VerticalBias::Alternating, BlfObjective::MinXMin),
+        (
+            OrderStrategy::Jittered(0x5EED_7A11 ^ (n_sets as u64)),
+            VerticalBias::TopLeft,
+            BlfObjective::MinXMax,
+        ),
+    ];
+
+    let candidates: Vec<Option<(SPSolution, f32)>> = combos
+        .par_iter()
+        .map(|&(ord, bias, obj)| {
+            if should_abort(Some(repack_deadline)) {
+                return None;
+            }
+            let mut prob = SPProblem::new(inst.clone()).ok()?;
+            prob.restore(sol);
+            let tail_pks: Vec<PItemKey> = prob
+                .layout()
+                .placed_items()
+                .iter()
+                .filter_map(|(pk, pi)| {
+                    if pi.shape().bbox().x_max > x_keep {
+                        Some(pk)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for pk in tail_pks {
+                prob.remove_item(pk);
+            }
+            construct_blf_remaining(pre, &mut prob, cache, ord, bias, obj, Some(repack_deadline))
+                .ok()
+                .flatten()
+        })
+        .collect();
+
+    let mut best: Option<(SPSolution, f32)> = None;
+    for cand in candidates.into_iter().flatten() {
+        if cand.1 < orig_w - 1.0 && best.as_ref().is_none_or(|(_, bw)| cand.1 < *bw) {
+            best = Some(cand);
+        }
+    }
+    Ok(best)
+}
+
+/// Targeted Near-Target Ruin-and-Recreate LNS:
+/// Excavates the rightmost protruding tail items plus up to 3 items bordering the largest
+/// internal low-density pocket (`x < 0.85 * l_target`), keeping intact clusters frozen, and
+/// repacks only those excavated items via exact multi-order CDE BLF within a strict 150 ms cap.
+pub fn ruin_recreate_near_target(
+    pre: &PreprocessedProblem,
+    instance: &SPInstance,
+    sol: &SPSolution,
+    cache: &PieceOrientCache,
+    seed: u64,
+    deadline: Instant,
+) -> Result<Option<(SPSolution, f32)>> {
+    let orig_w = sol.strip_width();
+    let l_target = pre.l_target_case_a();
+    if !orig_w.is_finite()
+        || orig_w <= l_target
+        || orig_w > l_target * 1.016
+        || should_abort(Some(deadline))
+    {
+        return Ok(None);
+    }
+
+    let lns_deadline = deadline.min(Instant::now() + Duration::from_millis(150));
+    let mut probe = SPProblem::new(instance.clone())?;
+    probe.restore(sol);
+    let n_placed = probe.n_placed_items();
+    if n_placed < 8 {
+        return Ok(None);
+    }
+
+    let mut ranked: Vec<(PItemKey, f32, Rect, usize)> = probe
+        .layout()
+        .placed_items()
+        .iter()
+        .map(|(pk, pi)| {
+            let bb = pi.shape().bbox();
+            (pk, bb.x_max, bb, pi.item().idx())
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let base_tail = (n_placed / 18).clamp(4, 14);
+    let mut ruin_pks: Vec<PItemKey> = Vec::with_capacity(20);
+    for &(pk, x_max, _, _) in &ranked {
+        if ruin_pks.len() < base_tail || (x_max > l_target - 8.0 && ruin_pks.len() < 16) {
+            ruin_pks.push(pk);
+        } else {
+            break;
+        }
+    }
+
+    // Locate lowest-occupancy internal cell in a 15x4 grid over [0, 0.85 * l_target] x [0, w_jagua]
+    // and excavate up to 3 non-tail pieces bordering that pocket so tail pieces can jump inward.
+    let w_jagua = pre.w_jagua_case_a().max(1.0);
+    let x_lim = (l_target * 0.85).max(1.0);
+    const GX: usize = 15;
+    const GY: usize = 4;
+    let mut occ = [0.0_f32; GX * GY];
+    let cell_w = x_lim / (GX as f32);
+    let cell_h = w_jagua / (GY as f32);
+    for &(_, _, bb, tidx) in &ranked {
+        if bb.x_min >= x_lim {
+            continue;
+        }
+        let ix0 = ((bb.x_min / cell_w).floor() as isize).clamp(0, (GX - 1) as isize) as usize;
+        let ix1 = ((bb.x_max.min(x_lim) / cell_w).floor() as isize).clamp(0, (GX - 1) as isize) as usize;
+        let iy0 = ((bb.y_min / cell_h).floor() as isize).clamp(0, (GY - 1) as isize) as usize;
+        let iy1 = ((bb.y_max / cell_h).floor() as isize).clamp(0, (GY - 1) as isize) as usize;
+        let cnt = ((ix1 - ix0 + 1) * (iy1 - iy0 + 1)).max(1) as f32;
+        let share = cache.area_by_type[tidx] / cnt;
+        for iy in iy0..=iy1 {
+            for ix in ix0..=ix1 {
+                occ[iy * GX + ix] += share;
+            }
+        }
+    }
+    let mut best_cell = 0usize;
+    let mut best_occ = f32::INFINITY;
+    for (ci, &v) in occ.iter().enumerate() {
+        if v < best_occ {
+            best_occ = v;
+            best_cell = ci;
+        }
+    }
+    let cx0 = (best_cell % GX) as f32 * cell_w - 0.35 * cell_w;
+    let cx1 = ((best_cell % GX) + 1) as f32 * cell_w + 0.35 * cell_w;
+    let cy0 = (best_cell / GX) as f32 * cell_h - 0.35 * cell_h;
+    let cy1 = ((best_cell / GX) + 1) as f32 * cell_h + 0.35 * cell_h;
+    let mut cav_added = 0usize;
+    for &(pk, _, bb, _) in &ranked {
+        if cav_added >= 3 {
+            break;
+        }
+        if ruin_pks.contains(&pk) {
+            continue;
+        }
+        if bb.x_min <= cx1 && cx0 <= bb.x_max && bb.y_min <= cy1 && cy0 <= bb.y_max {
+            ruin_pks.push(pk);
+            cav_added += 1;
+        }
+    }
+
+    let combos = [
+        (OrderStrategy::AreaDesc, VerticalBias::BottomLeft, BlfObjective::MinXMax),
+        (OrderStrategy::ConcaveFirst, VerticalBias::TopLeft, BlfObjective::MinXMax),
+        (
+            OrderStrategy::Jittered(seed ^ 0x4C4E_535F_7A11),
+            VerticalBias::Alternating,
+            BlfObjective::MinXMax,
+        ),
+    ];
+
+    let target_cap = (orig_w - 0.25).max(l_target);
+    let mut best: Option<(SPSolution, f32)> = None;
+    for &(ord, bias, obj) in &combos {
+        if should_abort(Some(lns_deadline)) {
+            break;
+        }
+        let mut prob = probe.clone();
+        for &pk in &ruin_pks {
+            prob.remove_item(pk);
+        }
+        if prob.change_strip_width(target_cap).is_err() {
+            continue;
+        }
+        if let Ok(Some((cand_sol, cand_w))) =
+            construct_blf_remaining(pre, &mut prob, cache, ord, bias, obj, Some(lns_deadline))
+            && prob.item_demand_qtys().iter().all(|&q| q == 0)
+            && cand_w < orig_w - 0.25
+        {
+            if cand_w <= l_target {
+                return Ok(Some((cand_sol, cand_w)));
+            }
+            if best.as_ref().is_none_or(|(_, bw)| cand_w < *bw) {
+                best = Some((cand_sol, cand_w));
+            }
+        }
+    }
+    Ok(best)
 }

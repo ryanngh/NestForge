@@ -71,7 +71,56 @@ pub struct PreprocessedProblem {
     pub b_credit: f64,
     pub n_ub: usize,
     pub n_ub_eff: usize,
+    pub has_impossible_piece: bool,
     pub boundary: BoundaryConfig,
+}
+
+fn piece_fits_sheet(shape: &PieceShape, min_rect_angle: f64, l: f64, w: f64) -> bool {
+    match shape {
+        PieceShape::Circle { radius } => 2.0 * (*radius) <= l.min(w) + 1e-6,
+        PieceShape::Polygon(verts) => {
+            if verts.is_empty() {
+                return false;
+            }
+            let fits_at = |theta: f64| -> bool {
+                let (s, c) = theta.sin_cos();
+                let mut min_x = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for &[x, y] in verts {
+                    let rx = x * c - y * s;
+                    let ry = x * s + y * c;
+                    if rx < min_x {
+                        min_x = rx;
+                    }
+                    if rx > max_x {
+                        max_x = rx;
+                    }
+                    if ry < min_y {
+                        min_y = ry;
+                    }
+                    if ry > max_y {
+                        max_y = ry;
+                    }
+                }
+                let bw = max_x - min_x;
+                let bh = max_y - min_y;
+                (bw <= l + 1e-6 && bh <= w + 1e-6) || (bh <= l + 1e-6 && bw <= w + 1e-6)
+            };
+
+            if fits_at(min_rect_angle) || fits_at(min_rect_angle + std::f64::consts::FRAC_PI_2) {
+                return true;
+            }
+            for k in 0..720 {
+                let theta = (k as f64) * PI / 720.0;
+                if fits_at(theta) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
 }
 
 impl PreprocessedProblem {
@@ -87,6 +136,15 @@ impl PreprocessedProblem {
         let mut pieces_per_set = 0usize;
         let mut a_set = 0.0f64;
         let mut p_set = 0.0f64;
+        let mut a_set_eff = 0.0f64;
+        let mut has_impossible_piece = false;
+        let mut all_circles = true;
+        let mut circle_r_min = f64::INFINITY;
+        let mut circle_r_max = f64::NEG_INFINITY;
+        let mut total_circle_qty = 0usize;
+
+        let exact_importer =
+            Importer::new(default_cde_config(), None, None).with_min_item_separation(1.0)?;
 
         for (idx, spec) in input.pieces.iter().enumerate() {
             let shape = spec.shape()?;
@@ -152,6 +210,44 @@ impl PreprocessedProblem {
             pieces_per_set += spec.quantity;
             a_set += (spec.quantity as f64) * area;
             p_set += (spec.quantity as f64) * perimeter;
+
+            if spec.quantity > 0 {
+                if !piece_fits_sheet(&shape, min_rect_angle, input.l, input.w) {
+                    has_impossible_piece = true;
+                }
+                let convex_inf = area + 0.5 * perimeter + PI * 0.25;
+                let inf_area = match &shape {
+                    PieceShape::Circle { radius } => {
+                        let r = *radius;
+                        if r < circle_r_min {
+                            circle_r_min = r;
+                        }
+                        if r > circle_r_max {
+                            circle_r_max = r;
+                        }
+                        total_circle_qty += spec.quantity;
+                        PI * (r + 0.5) * (r + 0.5)
+                    }
+                    PieceShape::Polygon(_) => {
+                        all_circles = false;
+                        let ext_item = ExtItem {
+                            id: idx as u64,
+                            orientation: ExtOrientation {
+                                rotation: ExtRotation::Continuous {},
+                                reflection_axes: vec![],
+                            },
+                            shape: ExtShape::SimplePolygon(ExtSPolygon(jagua_pts.clone())),
+                            min_quality: None,
+                        };
+                        let cd_area = exact_importer
+                            .import_item(&ext_item, idx)
+                            .map(|it| it.shape_cd().area() as f64)
+                            .unwrap_or(convex_inf);
+                        cd_area.min(convex_inf).max(area) * (1.0 - 2e-4)
+                    }
+                };
+                a_set_eff += (spec.quantity as f64) * inf_area;
+            }
             piece_index_by_id.insert(spec.id.clone(), idx);
 
             pieces.push(PieceMetrics {
@@ -171,18 +267,31 @@ impl PreprocessedProblem {
         }
 
         let sheet_area = input.l * input.w;
-        let a_set_eff = a_set + 0.5 * p_set;
         let b_credit = 0.5 * 2.0 * (input.l + input.w); // L + W = 7500 mm² for 6000x1500
-        let n_ub = if a_set > 0.0 {
-            (sheet_area / a_set).floor() as usize
+        let (n_ub, mut n_ub_eff) = if has_impossible_piece || a_set <= 0.0 || a_set_eff <= 0.0 {
+            (0usize, 0usize)
         } else {
-            0
+            let ub = (sheet_area / a_set).floor() as usize;
+            let ub_eff = (((sheet_area + b_credit) / a_set_eff).floor() as usize).min(ub);
+            (ub, ub_eff)
         };
-        let n_ub_eff = if a_set_eff > 0.0 {
-            ((sheet_area + b_credit) / a_set_eff).floor() as usize
-        } else {
-            0
-        };
+
+        // Groemer (1960) / Thue exact upper bound for equal-radius pure-circle inputs.
+        if !has_impossible_piece
+            && all_circles
+            && total_circle_qty > 0
+            && (circle_r_max - circle_r_min) <= 1e-4
+        {
+            let r = 0.5 * (circle_r_min + circle_r_max);
+            let r_inf = r + 0.5;
+            let cell_area = 2.0 * 3.0_f64.sqrt() * r_inf * r_inf;
+            let box_inf = (input.l + 1.0) * (input.w + 1.0)
+                - (4.0 - 2.0 * 3.0_f64.sqrt()) * r_inf * r_inf;
+            if box_inf > 0.0 && cell_area > 0.0 {
+                let max_disks = ((box_inf + 1e-6) / cell_area).floor().max(0.0) as usize;
+                n_ub_eff = n_ub_eff.min(max_disks / total_circle_qty);
+            }
+        }
 
         Ok(Self {
             input,
@@ -195,6 +304,7 @@ impl PreprocessedProblem {
             b_credit,
             n_ub,
             n_ub_eff,
+            has_impossible_piece,
             boundary,
         })
     }
@@ -345,5 +455,145 @@ impl PreprocessedProblem {
             items,
             strip_height: self.w_jagua_case_b(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{PieceSpec, ProblemInput};
+
+    fn make_rect_input(w_rect: f64, h_rect: f64, qty: usize) -> ProblemInput {
+        ProblemInput {
+            l: 6000.0,
+            w: 1500.0,
+            pieces: vec![PieceSpec {
+                id: "R".to_string(),
+                quantity: qty,
+                vertices: Some(vec![
+                    [0.0, 0.0],
+                    [w_rect, 0.0],
+                    [w_rect, h_rect],
+                    [0.0, h_rect],
+                ]),
+                radius: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn test_deep_concave_256v_comb_exact_offset_area() {
+        // Construct a 256-vertex deep comb with 63 narrow notches (0.6 mm wide, 180 mm deep).
+        // The +0.5 mm Minkowski buffer completely merges across each 0.6 mm notch,
+        // so true inflated area is far smaller than naive `area + 0.5 * perimeter`.
+        let n_teeth = 64usize;
+        let tooth_w = 6.0;
+        let notch_w = 0.6;
+        let pitch = tooth_w + notch_w;
+        let base_h = 20.0;
+        let tooth_h = 180.0;
+        let total_w = (n_teeth as f64) * tooth_w + ((n_teeth - 1) as f64) * notch_w;
+        let mut verts = Vec::with_capacity(256);
+        verts.push([0.0, 0.0]);
+        verts.push([total_w, 0.0]);
+        for i in (0..n_teeth).rev() {
+            let x_left = (i as f64) * pitch;
+            let x_right = x_left + tooth_w;
+            verts.push([x_right, base_h + tooth_h]);
+            verts.push([x_left, base_h + tooth_h]);
+            if i > 0 {
+                verts.push([x_left, base_h]);
+                verts.push([x_left - notch_w, base_h]);
+            }
+        }
+        assert_eq!(verts.len(), 256);
+
+        let input = ProblemInput {
+            l: 6000.0,
+            w: 1500.0,
+            pieces: vec![PieceSpec {
+                id: "COMB256".to_string(),
+                quantity: 1,
+                vertices: Some(verts),
+                radius: None,
+            }],
+        };
+        let pre = PreprocessedProblem::new(input).unwrap();
+        let naive_a_eff = pre.a_set + 0.5 * pre.p_set;
+        let naive_ub_eff = ((6000.0 * 1500.0 + pre.b_credit) / naive_a_eff).floor() as usize;
+        assert!(
+            pre.a_set_eff < naive_a_eff * 0.96,
+            "expected exact offset area ({:.1}) << naive a + 0.5*p ({:.1})",
+            pre.a_set_eff,
+            naive_a_eff
+        );
+        assert!(
+            pre.n_ub_eff > naive_ub_eff,
+            "exact n_ub_eff ({}) should strictly exceed naive ({})",
+            pre.n_ub_eff,
+            naive_ub_eff
+        );
+    }
+
+    #[test]
+    fn test_equal_radius_circles_groemer_thue_bound() {
+        let r = 100.0;
+        let input = ProblemInput {
+            l: 6000.0,
+            w: 1500.0,
+            pieces: vec![PieceSpec {
+                id: "C".to_string(),
+                quantity: 1,
+                vertices: None,
+                radius: Some(r),
+            }],
+        };
+        let pre = PreprocessedProblem::new(input).unwrap();
+        let raw_inf_ub = ((6000.0 * 1500.0 + pre.b_credit) / pre.a_set_eff).floor() as usize;
+        assert!(
+            pre.n_ub_eff < raw_inf_ub,
+            "Groemer/Thue bound ({}) should tighten raw inflated area bound ({})",
+            pre.n_ub_eff,
+            raw_inf_ub
+        );
+        assert!(pre.n_ub_eff >= 250 && pre.n_ub_eff <= 265);
+    }
+
+    #[test]
+    fn test_multi_radius_circles_not_capped_by_thue() {
+        let input = ProblemInput {
+            l: 6000.0,
+            w: 1500.0,
+            pieces: vec![
+                PieceSpec {
+                    id: "C_BIG".to_string(),
+                    quantity: 1,
+                    vertices: None,
+                    radius: Some(200.0),
+                },
+                PieceSpec {
+                    id: "C_SMALL".to_string(),
+                    quantity: 1,
+                    vertices: None,
+                    radius: Some(25.0),
+                },
+            ],
+        };
+        let pre = PreprocessedProblem::new(input).unwrap();
+        let raw_inf_ub = ((6000.0 * 1500.0 + pre.b_credit) / pre.a_set_eff).floor() as usize;
+        assert_eq!(pre.n_ub_eff, raw_inf_ub.min(pre.n_ub));
+    }
+
+    #[test]
+    fn test_impossible_and_diagonal_rod_feasibility() {
+        let pre_imp = PreprocessedProblem::new(make_rect_input(6250.0, 40.0, 1)).unwrap();
+        assert!(pre_imp.has_impossible_piece);
+        assert_eq!(pre_imp.n_ub, 0);
+        assert_eq!(pre_imp.n_ub_eff, 0);
+
+        // 6100 x 40 mm rod fits diagonally in 6000 x 1500 (diagonal = 6184.66 mm).
+        let pre_diag = PreprocessedProblem::new(make_rect_input(6100.0, 40.0, 1)).unwrap();
+        assert!(!pre_diag.has_impossible_piece);
+        assert!(pre_diag.n_ub_eff > 0);
     }
 }

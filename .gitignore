@@ -8,6 +8,7 @@ in_rand*/
 out_rand*/
 out_raw*/
 out_*/
+out_*.csv
 manifest_*.json
 rand*.csv
 
