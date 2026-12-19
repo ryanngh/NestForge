@@ -10,7 +10,7 @@ out_raw*/
 out_*/
 out_*.csv
 manifest_*.json
-rand*.csv
+/rand*.csv
 
 # Logs
 *.log

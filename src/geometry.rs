@@ -227,14 +227,17 @@ pub fn minimum_rotated_rectangle_angle(verts: &[[f64; 2]]) -> f64 {
 }
 
 /// Regular CCW polygon circumscribing a circle of `radius` centered at `(0, 0)`.
-/// Every edge has midpoint distance `radius` from the origin, and vertices sit at
+/// Phase-shifted by `PI / sides` so for any multiple-of-4 `sides` (e.g. 64, 128),
+/// top/bottom/left/right edges are flat at exact `±radius` (zero axis vertex spikes),
+/// while every edge midpoint lies at distance `radius` and vertices sit at
 /// `R_outer = radius / cos(PI / sides)`, strictly containing the true disk.
 pub fn circumscribed_regular_polygon(radius: f64, sides: usize) -> Vec<[f64; 2]> {
     assert!(sides >= 3, "circumscribed polygon requires >= 3 sides");
     let r_outer = radius / (PI / (sides as f64)).cos();
+    let phase = PI / (sides as f64);
     (0..sides)
         .map(|k| {
-            let angle = 2.0 * PI * (k as f64) / (sides as f64);
+            let angle = phase + 2.0 * PI * (k as f64) / (sides as f64);
             [r_outer * angle.cos(), r_outer * angle.sin()]
         })
         .collect()

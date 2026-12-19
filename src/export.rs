@@ -94,9 +94,17 @@ pub fn build_solution_output(
             for pose in &grouped[type_idx][start..end] {
                 match &piece.shape {
                     PieceShape::Polygon(orig_verts) => {
+                        let [sx, sy] = piece.origin_shift;
                         let transformed = orig_verts
                             .iter()
-                            .map(|&p| transform_point(p, pose.theta_rad, pose.tx, pose.ty))
+                            .map(|&p| {
+                                transform_point(
+                                    [p[0] - sx, p[1] - sy],
+                                    pose.theta_rad,
+                                    pose.tx,
+                                    pose.ty,
+                                )
+                            })
                             .collect();
                         placements.push(Placement {
                             set_id,
@@ -105,12 +113,31 @@ pub fn build_solution_output(
                             center: None,
                         });
                     }
-                    PieceShape::Circle { .. } => {
+                    PieceShape::Circle { radius } => {
+                        let r = *radius;
+                        let mut cx = pose.tx;
+                        let mut cy = pose.ty;
+                        if cx < r && cx >= r - 0.01 && r <= pre.input.l - r + 1e-6 {
+                            cx = r;
+                        } else if cx > pre.input.l - r
+                            && cx <= pre.input.l - r + 0.01
+                            && pre.input.l - r >= r - 1e-6
+                        {
+                            cx = pre.input.l - r;
+                        }
+                        if cy < r && cy >= r - 0.01 && r <= pre.input.w - r + 1e-6 {
+                            cy = r;
+                        } else if cy > pre.input.w - r
+                            && cy <= pre.input.w - r + 0.01
+                            && pre.input.w - r >= r - 1e-6
+                        {
+                            cy = pre.input.w - r;
+                        }
                         placements.push(Placement {
                             set_id,
                             piece_id: piece.id.clone(),
                             vertices: None,
-                            center: Some([pose.tx, pose.ty]),
+                            center: Some([cx, cy]),
                         });
                     }
                 }

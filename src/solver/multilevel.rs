@@ -76,6 +76,67 @@ impl HazardFilter<BasicHazardEntity> for ClusterFilter<'_> {
     }
 }
 
+/// Verifies a cluster's members remain strictly collision-free when instantiated via
+/// `cluster_member_world_dt` at large sheet coordinates (`0.5 * L` and `0.9 * L`),
+/// catching razor-touching templates vulnerable to f32 ULP rounding drift on 6000 mm sheets.
+fn is_cluster_valid_at_large_x(
+    pre: &PreprocessedProblem,
+    base_items: &[Arc<Item>],
+    members: &[ClusterMemberSpec],
+    local_bbox: Rect,
+) -> bool {
+    if members.len() <= 1 {
+        return true;
+    }
+    let cde_cfg = default_cde_config();
+    let l_target = pre.l_target_case_a().max(6000.0);
+    let w_jagua = pre.w_jagua_case_a();
+    let bw = local_bbox.width().max(1.0);
+    let bh = local_bbox.height().max(1.0);
+    let strip_w = l_target + bw + 40.0;
+    let strip_h = w_jagua.max(bh + 20.0);
+
+    let mut counts = vec![0usize; base_items.len()];
+    for m in members {
+        counts[m.type_idx] += 1;
+    }
+    let items: Vec<(Arc<Item>, usize)> = base_items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| (Arc::clone(it), counts[i]))
+        .collect();
+    let Ok(strip) = Strip::new(
+        strip_h,
+        cde_cfg,
+        ShapeModifyConfig {
+            offset: None,
+            simplify_tolerance: None,
+            narrow_concavity_cutoff: None,
+        },
+        strip_w,
+    ) else {
+        return false;
+    };
+    let inst = SPInstance::new(items, strip);
+    let cy = strip_h * 0.5;
+    for cx in [l_target * 0.5, (l_target * 0.9).max(bw * 0.5 + 10.0)] {
+        let Ok(mut prob) = SPProblem::new(inst.clone()) else {
+            return false;
+        };
+        let c_dt = DTransformation::new(0.0, (cx, cy));
+        for m in members {
+            prob.place_item(SPPlacement {
+                item_idx: m.type_idx,
+                d_transf: cluster_member_world_dt(m.rel_dt, c_dt),
+            });
+        }
+        if !prob.layout().is_collision_free() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Exact rigid composition: applies member's local pose first, then cluster's world pose.
 #[inline]
 pub fn cluster_member_world_dt(
@@ -430,7 +491,8 @@ fn discover_tiling_pairs_for_type(
                     }
                 }
             }
-            let tx1 = margin + hi - c1x;
+            let hi_safe = if single_free(hi + 0.02) { hi + 0.02 } else { hi };
+            let tx1 = margin + hi_safe - c1x;
             let dt1 = DTransformation::new(th1, (tx1, ty1));
 
             let x_min = (tx0 + rb0.x_min).min(tx1 + rb1.x_min);
@@ -819,6 +881,7 @@ fn discover_tiling_pairs_for_type(
                             }
                         }
                     }
+                    let hi_s = if check_s(hi_s + 0.002) { hi_s + 0.002 } else { hi_s };
                     let nx = px + hi_s * w.dx;
                     let ny = py + hi_s * w.dy;
                     poses4.push((nx, ny));
@@ -1035,7 +1098,8 @@ fn discover_cross_tiling_pairs(
                     }
                 }
             }
-            let tx1 = margin + hi - c1x;
+            let hi_safe = if single_free(hi + 0.02) { hi + 0.02 } else { hi };
+            let tx1 = margin + hi_safe - c1x;
             let dt1 = DTransformation::new(th1, (tx1, ty1));
 
             let x_min = (tx0 + rb0.x_min).min(tx1 + rb1.x_min);
@@ -1304,7 +1368,7 @@ fn discover_cross_tiling_pairs(
     let mut out = Vec::new();
     for w in winners {
         let gain = w.tile_fill - weighted_single_fill;
-        if !(w.tile_fill >= 0.74 && gain >= 0.025) {
+        if !(w.tile_fill >= 0.74 && gain >= 0.035) {
             continue;
         }
         let rb0 = rotated_bbox_fast(shape_a.as_ref(), w.th0);
@@ -1343,7 +1407,7 @@ fn discover_cross_tiling_pairs(
             total_area: area2,
             box_fill: w.tile_fill,
             gain_over_single: gain,
-            is_homogeneous: true,
+            is_homogeneous: false,
         });
     }
     Ok(out)
@@ -1485,11 +1549,11 @@ fn generate_cluster_candidates(
         }
     }
 
-    // 3. Sheet-Width Ribbon-Complement Column Candidates `(k*A + B)` (strictly scoped to large-piece n_ub_eff <= 16):
-    // Targets pieces whose 1-copy or 2-copy vertical stack leaves a 230..580 mm dead horizontal strip
+    // 3. Sheet-Width Ribbon-Complement Column Candidates `(k*A + B)` (strictly scoped to large-piece n_ub_eff <= 20):
+    // Targets pieces whose 1..3-copy vertical stack leaves a 230..580 mm dead horizontal strip
     // below W = 1500 mm, pairing them with a complementary-height piece B so total column height fills [89%, 99.6%] of W.
     drop(push_cand);
-    if pre.n_ub_eff <= 16 {
+    if pre.n_ub_eff <= 20 {
         let mut ribbon_types: Vec<usize> = (0..n_types)
             .filter(|&t| {
                 !is_circle[t]
@@ -1508,14 +1572,14 @@ fn generate_cluster_candidates(
             dims_by_type.push((mb.width().min(mb.height()), mb.width().max(mb.height())));
         }
         let mut ribbon_added = 0usize;
-        'ribbon: for &a in ribbon_types.iter().take(5) {
+        'ribbon: for &a in ribbon_types.iter().take(8) {
             let (d_min_a, d_max_a) = dims_by_type[a];
             for h_a in [d_max_a, d_min_a] {
-                if !(380.0..=980.0).contains(&h_a) {
+                if !(340.0..=980.0).contains(&h_a) {
                     continue;
                 }
                 let k = ((w_jagua - 2.0) / h_a).floor() as usize;
-                if !(1..=2).contains(&k) || pre.pieces[a].quantity * pre.n_ub_eff < 4 * k {
+                if !(1..=3).contains(&k) || pre.pieces[a].quantity * pre.n_ub_eff < 3 * k {
                     continue;
                 }
                 let rem_h = w_jagua - (k as f32) * h_a;
@@ -1549,7 +1613,7 @@ fn generate_cluster_candidates(
                             is_ribbon: true,
                         });
                         ribbon_added += 1;
-                        if ribbon_added >= 4 {
+                        if ribbon_added >= 6 {
                             break 'ribbon;
                         }
                     }
@@ -1796,7 +1860,7 @@ fn optimize_cluster_template(
                         lo = mid;
                     }
                 }
-                let shift = hi;
+                let shift = if pair_free(hi + 0.02) { hi + 0.02 } else { hi };
                 init_poses.push((t, dt0));
                 init_poses.push((t, dt1));
                 init_poses.push((t, DTransformation::new(dt0.rotation(), (dt0.translation().0 + shift, dt0.translation().1))));
@@ -2044,7 +2108,8 @@ fn optimize_cluster_template(
                     hi = mid;
                 }
             }
-            lo
+            let backed = (lo - 0.02).max(0.0);
+            if free_at(backed) { backed } else { lo }
         };
         prob.place_item(SPPlacement {
             item_idx: t,
@@ -2178,6 +2243,7 @@ pub fn coarsen_clusters(
     dom_tiling_types.truncate(12);
 
     // Discover cross-type mirror / complementary pairs `(t_a, t_b)` (critical when flipping is forbidden).
+    let min_cross_area_ratio = if pre.pieces.len() >= 10 { 0.45 } else { 0.60 };
     let mut cross_pair_scored: Vec<(bool, f64, usize, usize)> = Vec::new();
     for i in 0..dom_tiling_types.len() {
         for j in (i + 1)..dom_tiling_types.len() {
@@ -2186,7 +2252,7 @@ pub fn coarsen_clusters(
             let pa = &pre.pieces[t_a];
             let pb = &pre.pieces[t_b];
             let area_ratio = pa.area.min(pb.area) / pa.area.max(pb.area).max(1.0);
-            if area_ratio < 0.60 {
+            if area_ratio < min_cross_area_ratio {
                 continue;
             }
             let perim_ratio = pa.perimeter.min(pb.perimeter) / pa.perimeter.max(pb.perimeter).max(1.0);
@@ -2199,7 +2265,7 @@ pub fn coarsen_clusters(
     cross_pair_scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
     let cross_pair_cands: Vec<(usize, usize)> = cross_pair_scored
         .into_iter()
-        .take(6)
+        .take(10)
         .map(|(_, _, a, b)| (a, b))
         .collect();
 
@@ -2302,6 +2368,9 @@ pub fn coarsen_clusters(
             templates.push(tpl);
         }
     }
+    templates.retain(|tpl| {
+        is_cluster_valid_at_large_x(pre, base_items, &tpl.members, tpl.local_bbox)
+    });
 
     let w_jagua = pre.w_jagua_case_a();
     let tpl_sheet_eff = |t: &ClusterTemplate| -> f32 {
@@ -2424,7 +2493,7 @@ fn decompose_sets_to_clusters(
         let se = sf0.max(sf90).min(1.0);
         match mode {
             DecompMode::BestScore => (0.60 * se + 0.40 * t.box_fill) * (1.0 + 0.3 * t.gain_over_single.max(0.0)),
-            DecompMode::HomogeneousFirst => t.box_fill * (1.0 + 0.3 * t.gain_over_single.max(0.0)),
+            DecompMode::HomogeneousFirst => (0.35 * se + 0.65 * t.box_fill) * (1.0 + 0.3 * t.gain_over_single.max(0.0)),
             DecompMode::HeterogeneousFirst => (0.50 * se + 0.50 * t.box_fill) * (1.0 + 0.4 * t.gain_over_single.max(0.0)),
         }
     };
@@ -2579,7 +2648,7 @@ pub fn construct_cluster_blf(
         return Ok(None);
     }
     let mode = match mode_idx {
-        0 | 3 | 4 | 5 => DecompMode::BestScore,
+        0 | 3 | 4 | 5 | 6 | 8 | 9 => DecompMode::BestScore,
         1 => DecompMode::HomogeneousFirst,
         _ => DecompMode::HeterogeneousFirst,
     };
@@ -2613,6 +2682,14 @@ pub fn construct_cluster_blf(
         );
     }
 
+    let is_lattice_tile = |tpl: &ClusterTemplate| -> bool {
+        tpl.is_homogeneous
+            || (tpl.members.len() == 2
+                && tpl.box_fill >= 0.74
+                && tpl.local_bbox.height() < 0.85 * w_jagua)
+    };
+    let is_defrag_mode = mode_idx == 0 || (6..=9).contains(&mode_idx);
+
     let views_by_tpl: Vec<Vec<RotatedClusterView>> = templates
         .iter()
         .map(|tpl| {
@@ -2624,10 +2701,34 @@ pub fn construct_cluster_blf(
                         .total_cmp(&view_sheet_eff(a, tpl.total_area, w_jagua))
                 });
                 let best_se = view_sheet_eff(&vs[0], tpl.total_area, w_jagua);
-                if (mode_idx == 0 || mode_idx == 1 || mode_idx == 5) && tpl.is_homogeneous {
-                    // Modes 0, 1, 5: lock each homogeneous template to its single best non-mixing orientation
+                if mode_idx == 8 {
+                    // Wave-2 Mode 8: prefer alternate orthogonal orientation (if competitive) to break W mod h locks.
+                    if let Some(alt_i) = vs.iter().enumerate().skip(1).find_map(|(i, v)| {
+                        let dphi = (v.phi - vs[0].phi).abs();
+                        let is_ortho = (dphi - FRAC_PI_2).abs() < 0.2 || (dphi - 3.0 * FRAC_PI_2).abs() < 0.2;
+                        if is_ortho && view_sheet_eff(v, tpl.total_area, w_jagua) >= best_se * 0.78 {
+                            Some(i)
+                        } else {
+                            None
+                        }
+                    }) {
+                        vs.swap(0, alt_i);
+                    }
+                }
+                if (mode_idx == 0
+                    || mode_idx == 1
+                    || mode_idx == 5
+                    || mode_idx == 6
+                    || mode_idx == 8
+                    || mode_idx == 9)
+                    && is_lattice_tile(tpl)
+                {
+                    // Lock each lattice template to its single best non-mixing orientation
                     // (prevents stray 90-deg placements from shattering rows!).
                     vs.truncate(1);
+                } else if mode_idx == 7 {
+                    vs.retain(|v| view_sheet_eff(v, tpl.total_area, w_jagua) >= best_se * 0.85);
+                    vs.truncate(2);
                 } else {
                     vs.retain(|v| view_sheet_eff(v, tpl.total_area, w_jagua) >= best_se * 0.88);
                 }
@@ -2636,11 +2737,11 @@ pub fn construct_cluster_blf(
         })
         .collect();
 
-    // Mode 0 defragmentation: place FULL columns of every homogeneous template first,
+    // Defragmentation (Mode 0 & Wave-2 Modes 6..=9): place FULL columns of every lattice template first,
     // then place all partial-column remainders together so they fill ceiling voids & share one tail column!
     // Mode 5 keeps classic inline BestScore placement (no remainder deferral).
     let mut placement_plan: Vec<(usize, bool)> = Vec::with_capacity(chosen.len());
-    if mode_idx == 0 {
+    if is_defrag_mode {
         let mut counts = vec![0usize; templates.len()];
         let mut order_seen: Vec<usize> = Vec::new();
         for &t in &chosen {
@@ -2649,10 +2750,8 @@ pub fn construct_cluster_blf(
             }
             counts[t] += 1;
         }
-        let mut remainders: Vec<usize> = Vec::new();
-        for t in order_seen {
-            let cnt = counts[t];
-            let n_rows = if templates[t].is_homogeneous && !views_by_tpl[t].is_empty() {
+        let rows_for_tpl = |t: usize| -> usize {
+            if is_lattice_tile(&templates[t]) && !views_by_tpl[t].is_empty() {
                 let v = &views_by_tpl[t][0];
                 let h = v.rot_bbox.height();
                 let py = v.pitch_y.max(1.0);
@@ -2660,7 +2759,37 @@ pub fn construct_cluster_blf(
                 ((avail / (py + 0.08)).floor() as usize + 1).clamp(1, 20)
             } else {
                 1
-            };
+            }
+        };
+        match mode_idx {
+            6 => {
+                // Sort blocks by ascending ceiling waste (tightest vertical fit along W first).
+                order_seen.sort_by(|&a, &b| {
+                    let waste = |t: usize| -> f32 {
+                        if let Some(v) = views_by_tpl[t].first() {
+                            let nr = rows_for_tpl(t) as f32;
+                            let used_h = v.rot_bbox.height() + (nr - 1.0).max(0.0) * v.pitch_y;
+                            (w_jagua - used_h).max(0.0)
+                        } else {
+                            w_jagua
+                        }
+                    };
+                    waste(a).total_cmp(&waste(b))
+                });
+            }
+            8 => {
+                order_seen.reverse();
+            }
+            9 => {
+                let mut rng = FastRng::seed_from_u64(0xD3F9_A600 ^ (n_sets as u64));
+                rng.shuffle(&mut order_seen);
+            }
+            _ => {}
+        }
+        let mut remainders: Vec<usize> = Vec::new();
+        for t in order_seen {
+            let cnt = counts[t];
+            let n_rows = rows_for_tpl(t);
             let full = (cnt / n_rows) * n_rows;
             let rem = cnt - full;
             for _ in 0..full {
@@ -2727,7 +2856,7 @@ pub fn construct_cluster_blf(
         if views.is_empty() {
             continue;
         }
-        let top_down = false;
+        let top_down = mode_idx == 6 || mode_idx == 9;
         let mut best_pose: Option<(f32, usize, f32, f32)> = None;
 
         for attempt in 0..3 {
@@ -2740,7 +2869,7 @@ pub fn construct_cluster_blf(
                 let dx = (view.pitch_x * 0.25).clamp(15.0, 65.0);
                 let dy = (view.pitch_y * 0.25).clamp(12.0, 42.0);
 
-                let use_min_x_min = mode_idx % 3 == 1;
+                let use_min_x_min = mode_idx == 1 || mode_idx == 7 || mode_idx == 9;
                 let tx_upper = if let Some((best_score, _, _, _)) = best_pose {
                     let edge = if use_min_x_min { view.rot_bbox.x_min } else { view.rot_bbox.x_max };
                     tx_max.min(best_score - edge + dx)
@@ -2749,18 +2878,20 @@ pub fn construct_cluster_blf(
                 };
 
                 let mut col = col_cursor[tpl_idx][vi];
-                // For homogeneous templates in Modes 0/1, lock strictly to exact interlocking row lanes
-                // `ty_min + r * (pitch_y + 0.08)` so off-grid waist pockets never shatter subsequent columns.
-                let lock_rows = !is_rem && templates[tpl_idx].is_homogeneous && mode_idx != 2;
+                // For lattice templates in defrag/column modes, lock strictly to exact interlocking row lanes
+                // so off-grid waist pockets never shatter subsequent columns.
+                let lock_rows = !is_rem && is_lattice_tile(&templates[tpl_idx]) && mode_idx != 2 && mode_idx != 7;
                 let mut y_grid: Vec<f32> = Vec::with_capacity(40);
                 let py = view.pitch_y.max(1.0);
                 let n_rows = (((ty_max - ty_min) / py).floor() as usize + 1).clamp(1, 20);
                 for r in 0..n_rows {
-                    let y_b = ty_min + (r as f32) * (py + 0.08);
-                    if y_b <= ty_max {
-                        y_grid.push(y_b);
+                    if !lock_rows || !top_down {
+                        let y_b = ty_min + (r as f32) * (py + 0.08);
+                        if y_b <= ty_max {
+                            y_grid.push(y_b);
+                        }
                     }
-                    if !lock_rows {
+                    if !lock_rows || top_down {
                         let y_t = ty_max - (r as f32) * (py + 0.08);
                         if y_t >= ty_min {
                             y_grid.push(y_t);
@@ -2781,10 +2912,17 @@ pub fn construct_cluster_blf(
                     y_grid.reverse();
                 }
 
-                // Modes 0 & 5 clean-column placement: keep homogeneous clusters in aligned columns of `need_rows`
+                // Clean-column placement: keep lattice clusters in aligned columns of `need_rows`
                 // slots so ragged upstream edges cannot shear rows and jam vertical tooth interlocks.
                 let mut clean_col_found = false;
-                if lock_rows && (mode_idx == 0 || mode_idx == 5) && !y_grid.is_empty() {
+                if lock_rows
+                    && (mode_idx == 0
+                        || mode_idx == 5
+                        || mode_idx == 6
+                        || mode_idx == 8
+                        || mode_idx == 9)
+                    && !y_grid.is_empty()
+                {
                     let need_rows = rem_by_tpl[tpl_idx].min(y_grid.len()).max(1);
                     let mut chosen_col_pose: Option<(f32, f32)> = None;
                     if let Some(cx_cur) = col_x_by_tpl[tpl_idx][vi] {
@@ -2861,7 +2999,7 @@ pub fn construct_cluster_blf(
                         }
                     }
                     if let Some((rx, ry)) = chosen_col_pose {
-                        let y_dist = (ry - ty_min).max(0.0);
+                        let y_dist = if top_down { (ty_max - ry).max(0.0) } else { (ry - ty_min).max(0.0) };
                         let x_term = if use_min_x_min { rx + view.rot_bbox.x_min } else { rx + view.rot_bbox.x_max };
                         let score = x_term + 1e-4 * y_dist;
                         if best_pose.is_none_or(|(bs, _, _, _)| score < bs) {
@@ -2899,7 +3037,7 @@ pub fn construct_cluster_blf(
                                     top_down,
                                     true,
                                 );
-                                let y_dist = (ry - ty_min).max(0.0);
+                                let y_dist = if top_down { (ty_max - ry).max(0.0) } else { (ry - ty_min).max(0.0) };
                                 let x_term = if use_min_x_min { rx + view.rot_bbox.x_min } else { rx + view.rot_bbox.x_max };
                                 let score = x_term + 1e-4 * y_dist;
                                 if best_pose.is_none_or(|(bs, _, _, _)| score < bs) {
@@ -3008,13 +3146,24 @@ pub fn construct_cluster_blf(
         .fold(0.0_f32, f32::max);
 
     // Pour remaining singletons into gaps via existing BLF placer.
+    let (bf_ord, bf_bias, bf_obj) = match mode_idx {
+        6 => (OrderStrategy::AreaDesc, VerticalBias::TopLeft, BlfObjective::MinXMax),
+        7 => (OrderStrategy::ConcaveFirst, VerticalBias::Alternating, BlfObjective::MinXMin),
+        8 => (OrderStrategy::DiameterDesc, VerticalBias::TopLeft, BlfObjective::MinXMin),
+        9 => (
+            OrderStrategy::Jittered(0xC105_7E90 ^ (n_sets as u64)),
+            VerticalBias::Alternating,
+            BlfObjective::MinXMax,
+        ),
+        _ => (OrderStrategy::ConvexHullAreaDesc, VerticalBias::BottomLeft, BlfObjective::MinXMax),
+    };
     let Some((sol, w)) = construct_blf_remaining(
         pre,
         &mut prob,
         singleton_cache,
-        OrderStrategy::ConvexHullAreaDesc,
-        VerticalBias::BottomLeft,
-        BlfObjective::MinXMax,
+        bf_ord,
+        bf_bias,
+        bf_obj,
         deadline,
     )?
     else {
@@ -3437,7 +3586,6 @@ fn eval_cluster_candidate(
         let scratch = &mut scratch_polys[type_idx];
         scratch.transform_from(base_shape.as_ref(), &world_dt.compose());
 
-        let row = id * weights.n;
         let mut hit_ext = false;
         let mut loaded = false;
         collector.clear();
@@ -3450,7 +3598,7 @@ fn eval_cluster_candidate(
                             scratch_soa.load_from_poly(scratch);
                             loaded = true;
                         }
-                        let w = weights.pair_w[row + j];
+                        let w = weights.pair_weight(id, j);
                         let rem = if cutoff.is_finite() { (cutoff - acc) / w } else { f32::INFINITY };
                         if let Some(p) = pair_overlap_penalty_bounded(scratch_soa, tracker.placed_soa_of(j), rem) {
                             acc += w * p;
@@ -3480,7 +3628,7 @@ fn eval_cluster_candidate(
                             scratch_soa.load_from_poly(scratch);
                             loaded = true;
                         }
-                        let w = weights.pair_w[row + j];
+                        let w = weights.pair_weight(id, j);
                         let rem = if cutoff.is_finite() { (cutoff - acc) / w } else { f32::INFINITY };
                         if let Some(p) = pair_overlap_penalty_bounded(scratch_soa, tracker.placed_soa_of(j), rem) {
                             acc += w * p;

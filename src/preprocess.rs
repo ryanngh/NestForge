@@ -56,6 +56,7 @@ pub struct PieceMetrics {
     pub diameter: f64,
     pub solidity: f64,
     pub min_rect_angle: f64,
+    pub origin_shift: [f64; 2],
     pub jagua_vertices: Vec<(f32, f32)>,
 }
 
@@ -148,7 +149,7 @@ impl PreprocessedProblem {
 
         for (idx, spec) in input.pieces.iter().enumerate() {
             let shape = spec.shape()?;
-            let (area, perimeter, centroid, bounding_radius, diameter, solidity, min_rect_angle, jagua_pts) =
+            let (area, perimeter, centroid, bounding_radius, diameter, solidity, min_rect_angle, origin_shift, jagua_pts) =
                 match &shape {
                     PieceShape::Polygon(verts) => {
                         let area = polygon_area(verts);
@@ -163,7 +164,32 @@ impl PreprocessedProblem {
                             1.0
                         };
                         let min_rect_angle = minimum_rotated_rectangle_angle(verts);
-                        let cleaned = remove_collinear_vertices(verts, 1e-6);
+                        let mut min_x = f64::INFINITY;
+                        let mut max_x = f64::NEG_INFINITY;
+                        let mut min_y = f64::INFINITY;
+                        let mut max_y = f64::NEG_INFINITY;
+                        let mut max_abs = 0.0_f64;
+                        for &[x, y] in verts {
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x);
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                            max_abs = max_abs.max(x.abs()).max(y.abs());
+                        }
+                        let origin_shift = if max_abs > 1000.0 {
+                            [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)]
+                        } else {
+                            [0.0, 0.0]
+                        };
+                        let cleaned = if origin_shift != [0.0, 0.0] {
+                            let shifted: Vec<[f64; 2]> = verts
+                                .iter()
+                                .map(|&[x, y]| [x - origin_shift[0], y - origin_shift[1]])
+                                .collect();
+                            remove_collinear_vertices(&shifted, 1e-6)
+                        } else {
+                            remove_collinear_vertices(verts, 1e-6)
+                        };
                         let pts = cleaned
                             .into_iter()
                             .map(|[x, y]| (x as f32, y as f32))
@@ -176,6 +202,7 @@ impl PreprocessedProblem {
                             diameter,
                             solidity,
                             min_rect_angle,
+                            origin_shift,
                             pts,
                         )
                     }
@@ -184,9 +211,38 @@ impl PreprocessedProblem {
                         let area = PI * r * r;
                         let perimeter = 2.0 * PI * r;
                         let centroid = [0.0, 0.0];
-                        let approx = circumscribed_regular_polygon(r, CIRCLE_APPROX_SIDES);
+                        let sides = if r >= 200.0 { 128 } else { CIRCLE_APPROX_SIDES };
+                        let mut approx = circumscribed_regular_polygon(r, sides);
                         let bounding_radius =
                             approx.first().map(|p| p[0].hypot(p[1])).unwrap_or(r);
+                        // For exact sheet-width/length circles (2*r == W or L), trim only the tiny
+                        // <= 0.01 mm delta_wall/EPS_IN overshoot at the flat wall tangent edges of
+                        // the jagua proxy so the circle fits inside w_jagua/l_target while keeping
+                        // full circumscribed radius everywhere else (>= 1.005 mm pairwise gap).
+                        let sep_f64 = boundary.sep_safe as f64;
+                        let wall_f64 = boundary.delta_wall as f64;
+                        if 2.0 * r <= input.w + 1e-6 {
+                            let w_jagua = input.w + sep_f64 - 2.0 * wall_f64;
+                            let y_cap = 0.5 * (w_jagua - sep_f64) - 0.005;
+                            if r > y_cap && y_cap > 0.0 {
+                                for p in &mut approx {
+                                    if p[1].abs() > y_cap {
+                                        p[1] = p[1].clamp(-y_cap, y_cap);
+                                    }
+                                }
+                            }
+                        }
+                        if 2.0 * r <= input.l + 1e-6 {
+                            let l_jagua = input.l + sep_f64 - 2.0 * wall_f64;
+                            let x_cap = 0.5 * (l_jagua - sep_f64) - 0.005;
+                            if r > x_cap && x_cap > 0.0 {
+                                for p in &mut approx {
+                                    if p[0].abs() > x_cap {
+                                        p[0] = p[0].clamp(-x_cap, x_cap);
+                                    }
+                                }
+                            }
+                        }
                         let diameter = 2.0 * r;
                         let solidity = 1.0;
                         let min_rect_angle = 0.0;
@@ -202,6 +258,7 @@ impl PreprocessedProblem {
                             diameter,
                             solidity,
                             min_rect_angle,
+                            [0.0, 0.0],
                             pts,
                         )
                     }
@@ -262,6 +319,7 @@ impl PreprocessedProblem {
                 diameter,
                 solidity,
                 min_rect_angle,
+                origin_shift,
                 jagua_vertices: jagua_pts,
             });
         }
